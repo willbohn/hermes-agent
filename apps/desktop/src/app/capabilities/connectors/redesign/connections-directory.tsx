@@ -20,7 +20,8 @@ import {
   type ConnectionCardSection,
   type ConnectionsFilterState,
   EMPTY_CONNECTIONS_FILTER,
-  groupCardsForMainPage
+  groupCardsForMainPage,
+  isConnectionsFilterActive
 } from './filter-logic'
 import { cardCtaKind, categoryOfCard, type ConnectionCategoryId, type ConnectionInterfaceMode } from './taxonomy'
 
@@ -161,8 +162,24 @@ function DirectorySkeleton() {
   )
 }
 
-function DirectoryEmpty({ filter, onClear }: { filter: ConnectionsFilterState; onClear: () => void }) {
+export interface DirectoryEmptyProps {
+  filter: ConnectionsFilterState
+  filtered: boolean
+  onClear: () => void
+}
+
+export function DirectoryEmpty({ filter, filtered, onClear }: DirectoryEmptyProps) {
   const copy = useConnectionsCopy()
+
+  if (!filtered) {
+    return (
+      <PageCard className="conn-empty">
+        <p className="conn-empty-title">{copy.page.emptyTitle}</p>
+        <p className="conn-empty-body">{copy.page.emptyBody}</p>
+      </PageCard>
+    )
+  }
+
   const query = filter.query.trim()
 
   return (
@@ -222,11 +239,16 @@ export function ConnectionsDirectoryRedesign({
 }: ConnectionsDirectoryRedesignProps) {
   const copy = useConnectionsCopy()
   const deferredQuery = useDeferredValue(filter.query)
-  const sections = useMemo(
-    () =>
-      groupCardsForMainPage(cards, mode, deferredQuery === filter.query ? filter : { ...filter, query: deferredQuery }),
-    [cards, mode, filter, deferredQuery]
+  const effectiveFilter = useMemo(
+    () => (deferredQuery === filter.query ? filter : { ...filter, query: deferredQuery }),
+    [filter, deferredQuery]
   )
+  const sections = useMemo(
+    () => groupCardsForMainPage(cards, mode, effectiveFilter),
+    [cards, mode, effectiveFilter]
+  )
+  const filterActive = isConnectionsFilterActive(filter)
+  const filtered = cards.length > 0 || filterActive
   const showSkeleton = loading && cards.length === 0
   const addAction =
     onAddServer === undefined ? undefined : (
@@ -275,7 +297,13 @@ export function ConnectionsDirectoryRedesign({
       {showSkeleton ? (
         <DirectorySkeleton />
       ) : sections.length === 0 ? (
-        <DirectoryEmpty filter={filter} onClear={() => onFilterChange(EMPTY_CONNECTIONS_FILTER)} />
+        hostedFailed && !filtered ? null : (
+          <DirectoryEmpty
+            filter={filterActive ? filter : effectiveFilter}
+            filtered={filtered}
+            onClear={() => onFilterChange(EMPTY_CONNECTIONS_FILTER)}
+          />
+        )
       ) : (
         <div className="conn-sections">
           {sections.map(section => {

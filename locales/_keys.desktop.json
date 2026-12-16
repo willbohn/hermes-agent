@@ -3608,6 +3608,8 @@
     "redesign.connections.filters.statusNotConnected",
     "redesign.connections.filters.title",
     "redesign.connections.page.appsTab",
+    "redesign.connections.page.emptyBody",
+    "redesign.connections.page.emptyTitle",
     "redesign.connections.page.subtitle",
     "redesign.connections.page.title",
     "redesign.connections.provider.account",

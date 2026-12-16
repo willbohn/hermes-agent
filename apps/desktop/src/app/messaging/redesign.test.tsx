@@ -346,6 +346,21 @@ describe('Messaging redesign list', () => {
     expect(chipTone('Microsoft Teams', 'Starting')).toBe('warn')
     expect(chipTone('Signal', 'Disabled')).toBe('neutral')
   })
+
+  it('omits the filter-blaming empty hint when no platforms exist and no search or filter is active', async () => {
+    getMessagingPlatforms.mockResolvedValue({ available: [], platforms: [] })
+
+    await renderMessaging()
+
+    expect(await screen.findByText('No messaging platforms found')).toBeTruthy()
+    expect(screen.queryByText('Try another search or filter.')).toBeNull()
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search messaging...' }), {
+      target: { value: 'telegram' }
+    })
+
+    expect(screen.getByText('No platforms match “telegram”.')).toBeTruthy()
+  })
 })
 
 function rowFor(name: string): HTMLElement {

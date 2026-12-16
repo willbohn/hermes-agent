@@ -123,6 +123,8 @@ export const fr: ConnectionsCopy = {
   },
   page: {
     appsTab: 'Applis',
+    emptyBody: 'Les applis disponibles et les serveurs MCP que vous ajoutez s’affichent ici.',
+    emptyTitle: 'Aucune appli disponible pour l’instant',
     subtitle: 'Les applis et outils que Hermes peut utiliser pour vous.',
     title: 'Connexions'
   },
@@ -393,6 +395,8 @@ export const de: ConnectionsCopy = {
   },
   page: {
     appsTab: 'Apps',
+    emptyBody: 'Verfügbare Apps und hinzugefügte MCP-Server erscheinen hier.',
+    emptyTitle: 'Noch keine Apps verfügbar',
     subtitle: 'Apps und Werkzeuge, die Hermes für dich nutzen kann.',
     title: 'Verbindungen'
   },
@@ -665,6 +669,8 @@ export const es: ConnectionsCopy = {
   },
   page: {
     appsTab: 'Apps',
+    emptyBody: 'Las apps disponibles y los servidores MCP que añadas aparecerán aquí.',
+    emptyTitle: 'Aún no hay apps disponibles',
     subtitle: 'Las apps y herramientas que Hermes puede usar por ti.',
     title: 'Conexiones'
   },

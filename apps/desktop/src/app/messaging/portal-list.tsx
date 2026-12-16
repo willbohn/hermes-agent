@@ -356,7 +356,9 @@ export function MessagingList({
   const { t } = useI18n()
   const m = t.messaging
   const needle = normalize(query)
+  const trimmedQuery = query.trim()
   const activeFilter = clampMessagingFilter(filter, platforms)
+  const filtered = Boolean(needle) || activeFilter !== 'all'
   const visiblePlatforms = platforms.filter(platform => messagingMatches(platform, activeFilter, query))
   const visibleCatalog = catalog.filter(
     row => activeFilter === 'all' && (!needle || normalize(`${row.title} ${row.name}`).includes(needle))
@@ -394,7 +396,9 @@ export function MessagingList({
       {populated.length === 0 ? (
         <PageCard className="conn-empty msg-empty">
           <p className="conn-empty-title">{m.emptyTitle}</p>
-          <p className="conn-empty-body">{query ? m.emptyQuery(query) : m.emptyBody}</p>
+          {filtered ? (
+            <p className="conn-empty-body">{needle ? m.emptyQuery(trimmedQuery) : m.emptyBody}</p>
+          ) : null}
         </PageCard>
       ) : (
         <div className="conn-sections msg-sections">

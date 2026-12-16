@@ -123,6 +123,8 @@ export const ja: ConnectionsCopy = {
   },
   page: {
     appsTab: 'アプリ',
+    emptyBody: '利用できるアプリや追加した MCP サーバーがここに表示されます。',
+    emptyTitle: '利用できるアプリはまだありません',
     subtitle: 'Hermes があなたの代わりに使えるアプリとツール。',
     title: '接続'
   },
@@ -395,6 +397,8 @@ export const zh: ConnectionsCopy = {
   },
   page: {
     appsTab: '应用',
+    emptyBody: '可用的应用和你添加的 MCP 服务器会显示在这里。',
+    emptyTitle: '暂无可用应用',
     subtitle: 'Hermes 可以为你使用的应用和工具。',
     title: '连接'
   },
@@ -665,6 +669,8 @@ export const zhHant: ConnectionsCopy = {
   },
   page: {
     appsTab: '應用程式',
+    emptyBody: '可用的應用程式與你新增的 MCP 伺服器會顯示在這裡。',
+    emptyTitle: '尚無可用應用程式',
     subtitle: 'Hermes 可以為你使用的應用程式與工具。',
     title: '連線'
   },
@@ -954,6 +960,8 @@ export const ru: ConnectionsCopy = {
   },
   page: {
     appsTab: 'Приложения',
+    emptyBody: 'Здесь появятся доступные приложения и добавленные серверы MCP.',
+    emptyTitle: 'Доступных приложений пока нет',
     subtitle: 'Приложения и инструменты, которые Hermes может использовать за вас.',
     title: 'Подключения'
   },
@@ -1226,6 +1234,8 @@ export const ar: ConnectionsCopy = {
   },
   page: {
     appsTab: 'التطبيقات',
+    emptyBody: 'ستظهر هنا التطبيقات المتاحة وخوادم MCP التي تضيفها.',
+    emptyTitle: 'لا توجد تطبيقات متاحة بعد',
     subtitle: 'التطبيقات والأدوات التي يمكن لـ Hermes استخدامها نيابةً عنك.',
     title: 'الاتصالات'
   },

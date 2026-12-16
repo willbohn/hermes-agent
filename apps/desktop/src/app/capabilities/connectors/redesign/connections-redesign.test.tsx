@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
@@ -19,6 +19,7 @@ import type { HostedConnectorsView } from '../data/queries'
 import type * as ConnectorRpcModule from '../data/rpc'
 import { asConnectorError, removeConnectorAccount } from '../data/rpc'
 import { cardKey, deriveCards, localWay, mergeCard } from '../derive'
+import { HostedNotice } from '../hosted-notice'
 import type {
   AccountRow,
   ConnectorCardModel,
@@ -209,18 +210,22 @@ function baseViewProps(overrides: Partial<ConnectionsViewProps> = {}): Connectio
 
 function DirectoryHarness({
   cards = DIRECTORY_CARDS,
-  onSubviewChange,
-  hosted = hostedView()
+  hosted = hostedView(),
+  hostedFailed,
+  notices,
+  onSubviewChange
 }: {
   cards?: readonly ConnectorCardModel[]
   hosted?: HostedConnectorsView
+  hostedFailed?: boolean
+  notices?: ReactNode
   onSubviewChange?: (inSubview: boolean) => void
 }) {
   const [open, setOpen] = useState<ConnectorCardModel | null>(null)
 
   return (
     <ConnectionsView
-      {...baseViewProps({ cards, hosted, onSubviewChange })}
+      {...baseViewProps({ cards, hosted, hostedFailed, notices, onSubviewChange })}
       onCloseCard={() => setOpen(null)}
       onOpenCard={setOpen}
       openCard={open}
@@ -435,6 +440,59 @@ describe('ConnectionsView directory', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
     expect(screen.getByText('Slack')).toBeTruthy()
+  })
+
+  it('shows the empty-catalog state without Clear all when no apps exist, and shows filter no-results only while filtering', () => {
+    const view = renderDirectory({
+      cards: [],
+      notices: <HostedNotice hasGuest={false} phase="unavailable" />
+    })
+
+    expect(screen.getByText('Managed apps are not available for this account yet.')).toBeTruthy()
+    expect(screen.getByText('No apps available yet')).toBeTruthy()
+    expect(screen.queryByText('No connections match')).toBeNull()
+    expect(screen.queryByText(/Nothing matches these filters/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull()
+
+    const search = screen.getByRole('textbox', { name: 'Search for apps and keywords' })
+    fireEvent.change(search, { target: { value: 'slack' } })
+
+    expect(screen.getByText('No connections match')).toBeTruthy()
+    expect(screen.getByText(/Nothing matches “slack”/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }))
+
+    expect(screen.getByText('No apps available yet')).toBeTruthy()
+    expect(screen.queryByText('No connections match')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull()
+
+    view.rerender(
+      <I18nProvider>
+        <DirectoryHarness cards={[]} hostedFailed />
+      </I18nProvider>
+    )
+
+    expect(screen.getByRole('alert').textContent).toContain('Connections could not load')
+    expect(screen.queryByText('No apps available yet')).toBeNull()
+    expect(screen.queryByText('No connections match')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull()
+  })
+
+  it('shows the empty state instead of filter no-results when an open category page has no apps and no active filter', () => {
+    const view = renderDirectory({ cards: [CLOUDFLARE] })
+
+    fireEvent.click(within(sectionFor('Engineering')).getByRole('button', { name: 'See all 1' }))
+    expect(screen.getByRole('heading', { level: 1, name: 'Engineering' })).toBeTruthy()
+
+    view.rerender(
+      <I18nProvider>
+        <DirectoryHarness cards={[]} />
+      </I18nProvider>
+    )
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Engineering' })).toBeTruthy()
+    expect(screen.getByText('No apps available yet')).toBeTruthy()
+    expect(screen.queryByText('No connections match')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull()
   })
 })
 
