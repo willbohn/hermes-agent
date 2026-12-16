@@ -1168,33 +1168,32 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
     except Exception:
         pass  # best-effort; never block migration on sanitize failure
 
-    from hermes_cli.config_migrations import (
-        _execute_migration_pass, commit_migration, finish_migration_effects,
-        prepare_readonly_home_for_migration_lock)
+    from hermes_cli.config_migrations import _execute_migration_pass, commit_migration, finish_migration_effects, prepare_readonly_home_for_migration_lock
+    from hermes_cli.plugins_discovery import suppress_plugin_discovery
 
-    effects = []
-    # Lock order: _CONFIG_LOCK -> _path_write_lock(config.yaml) -> _path_write_lock(.env).
-    cfg_path = get_config_path()
-    with _CONFIG_LOCK:
-        take_file_lock = prepare_readonly_home_for_migration_lock(cfg_path)
-        with (_path_write_lock(cfg_path, "config") if take_file_lock else nullcontext()):
-            stamp, latest_ver = read_config_version_stamp(raise_on_parse_error=True)
-            current_ver = 0 if stamp is None else stamp
-            newer = stamp is not None and current_ver > latest_ver
-            original = read_raw_config()
-            unreadable = isinstance(original, FailedConfigRead)
-            config, stamp_to, refused_reason = _execute_migration_pass(
-                original, current_ver, latest_ver,
-                has_explicit_version=stamp is not None,
-                read_error=str(original.read_error) if unreadable else None,
-                results=results, effects=effects, quiet=quiet)
-            if refused_reason is not None:
-                sys.stderr.write(f"⚠ hermes config: {refused_reason}\n")
-                if not quiet:
-                    print(f"  ⚠ {refused_reason}")
-            finish_migration_effects(effects, results)
-            written = commit_migration(config, original, stamp_to, current_ver, unreadable)
-    _warn_invalid_platform_toolsets(config, results, quiet)
+    effects, cfg_path = [], get_config_path()
+    # Lock order: _CONFIG_LOCK -> _path_write_lock(config.yaml) -> _path_write_lock(.env); no cold plugin discovery.
+    with suppress_plugin_discovery():
+        with _CONFIG_LOCK:
+            take_file_lock = prepare_readonly_home_for_migration_lock(cfg_path)
+            with (_path_write_lock(cfg_path, "config") if take_file_lock else nullcontext()):
+                stamp, latest_ver = read_config_version_stamp(raise_on_parse_error=True)
+                current_ver = 0 if stamp is None else stamp
+                newer = stamp is not None and current_ver > latest_ver
+                original = read_raw_config()
+                unreadable = isinstance(original, FailedConfigRead)
+                config, stamp_to, refused_reason = _execute_migration_pass(
+                    original, current_ver, latest_ver,
+                    has_explicit_version=stamp is not None,
+                    read_error=str(original.read_error) if unreadable else None,
+                    results=results, effects=effects, quiet=quiet)
+                if refused_reason is not None:
+                    sys.stderr.write(f"⚠ hermes config: {refused_reason}\n")
+                    if not quiet:
+                        print(f"  ⚠ {refused_reason}")
+                finish_migration_effects(effects, results)
+                written = commit_migration(config, original, stamp_to, current_ver, unreadable)
+        _warn_invalid_platform_toolsets(config, results, quiet)
     if written and stamp_to is not None and current_ver < stamp_to and not quiet:
         print(f"Config version: {current_ver} → {stamp_to}")
 

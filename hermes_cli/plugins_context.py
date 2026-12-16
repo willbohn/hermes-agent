@@ -49,7 +49,8 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
 
     def _abandon_load(self) -> None:
         """Mark this load as timed out; every later ``register_*``/``subscribe``/``on_unload`` is ignored."""
-        self._load_abandoned = True
+        with _facade().replacement_coordinator.transaction():
+            self._load_abandoned = True
 
     @property
     def plugin_id(self) -> str:
@@ -298,7 +299,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         # tracking makes unload/force-reload remove this transport.
         self._track_mapping_entry("approval_transport", clean, transports, entry, None)
 
-    @_serialized_replacement
     def register_tool(
         self, name: str, toolset: str, schema: dict, handler: Callable,
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
@@ -314,6 +314,9 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         replaces a same-named built-in (without it a name claimed by another toolset is rejected) and
         needs operator opt-in via ``plugins.entries.<plugin_id>.allow_tool_override: true`` — otherwise
         any enabled plugin could silently replace a privileged built-in like ``write_file`` (#23194)."""
+        # Check config consent before acquiring replacement_coordinator._lock so a load_config()
+        # call never nests _CONFIG_LOCK inside the replacement lock (avoids AB-BA deadlocks with
+        # _dispose_registrations on load timeout).
         if override and not self._tool_override_allowed(name):
             raise _facade().PluginToolOverrideError(
                 f"Plugin {self.manifest.name!r} cannot override built-in tool {name!r}. Set "
@@ -321,28 +324,35 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 f"in config.yaml to allow this plugin to replace built-in tools."
             )
         from tools.registry import registry
-        scope = self._manager.scope_key
-        previous = registry.snapshot_registration(name, scope=scope)
-        if previous is None and not override and registry.get_entry(name, scope=scope) is not None:
-            _facade().logger.warning("Plugin %s tried to shadow global tool %s without override=True",
-                                     self.manifest.name, name)
-            return None
-        registry.register(
-            name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
-            requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
-            override=override, scope=scope, default_platforms=default_platforms,
-        )
-        registered = registry.snapshot_registration(name, scope=scope)
-        handle = None
-        if registered is not None and registered is not previous and registered.handler is handler:
-            self._manager._plugin_tool_names.add(name)
-            handle = self._manager._track_scoped_registration(
-                self.manifest, "tool", name, registry, registered, previous,
-                finalize=lambda: self._manager._remove_tool_name_if_unowned(name),
+        with _facade().replacement_coordinator.transaction():
+            if getattr(self, "_load_abandoned", False):
+                _facade().logger.warning(
+                    "Plugin '%s' called %s() after its load timed out; ignored",
+                    self.manifest.name, "register_tool",
+                )
+                return None
+            scope = self._manager.scope_key
+            previous = registry.snapshot_registration(name, scope=scope)
+            if previous is None and not override and registry.get_entry(name, scope=scope) is not None:
+                _facade().logger.warning("Plugin %s tried to shadow global tool %s without override=True",
+                                         self.manifest.name, name)
+                return None
+            registry.register(
+                name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
+                requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
+                override=override, scope=scope, default_platforms=default_platforms,
             )
-        _facade().logger.debug("Plugin %s registered tool: %s%s", self.manifest.name, name,
-                               " (override)" if override else "")
-        return handle
+            registered = registry.snapshot_registration(name, scope=scope)
+            handle = None
+            if registered is not None and registered is not previous and registered.handler is handler:
+                self._manager._plugin_tool_names.add(name)
+                handle = self._manager._track_scoped_registration(
+                    self.manifest, "tool", name, registry, registered, previous,
+                    finalize=lambda: self._manager._remove_tool_name_if_unowned(name),
+                )
+            _facade().logger.debug("Plugin %s registered tool: %s%s", self.manifest.name, name,
+                                   " (override)" if override else "")
+            return handle
 
     def call_mcp(
         self, server: str, tool: str, arguments: Optional[dict[str, Any]] = None,

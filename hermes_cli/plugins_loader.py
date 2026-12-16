@@ -175,8 +175,14 @@ def _serialized_replacement(method):
     @wraps(method)
     def wrapped(*args, **kwargs):
         with replacement_coordinator.transaction():
+            if args and getattr(args[0], "_load_abandoned", False):
+                manifest = getattr(args[0], "manifest", None)
+                logger.warning(
+                    "Plugin '%s' called %s() after its load timed out; ignored",
+                    getattr(manifest, "name", "<unknown>"), method.__name__,
+                )
+                return None
             return method(*args, **kwargs)
-
     return wrapped
 
 
@@ -761,7 +767,8 @@ class PluginLoaderMixin:
             # whole process (and every other plugin's registry) down with it; KeyboardInterrupt still propagates.
             # PluginLoadTimeout lands here as well: the abandoned worker's later registrations are refused
             # by ``ctx``, and whatever it registered before hanging is disposed below.
-            owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
+            with replacement_coordinator.transaction():
+                owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
             loaded.error = _load_error_text(exc)
@@ -827,10 +834,13 @@ class PluginLoaderMixin:
         from hermes_cli.plugins import PluginContext
         from tools.registry import registry as _registry
         scope = self.scope_key
+        # Evaluate config consent before entering replacement_coordinator.transaction() so
+        # load_config() never nests _CONFIG_LOCK inside replacement_coordinator._lock.
+        allowed = PluginContext(manifest, self)._tool_override_allowed("")  # ty: ignore[invalid-argument-type]
         with replacement_coordinator.transaction():
             previous_policy = _registry.snapshot_plugin_override_policy(module_name, scope=scope)
             current_policy = _registry.register_plugin_override_policy(
-                module_name, PluginContext(manifest, self)._tool_override_allowed(""), scope=scope,
+                module_name, allowed, scope=scope,
             )
             policy_lease = replacement_coordinator.acquire(
                 ("tool_override_policy", scope, module_name), current=current_policy,

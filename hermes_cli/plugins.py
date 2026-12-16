@@ -1003,7 +1003,7 @@ def discover_plugins(force: bool = False) -> None:
     background discovery instead of racing a second scan."""
     from agent.safe_worker_policy import safe_worker_enabled
 
-    if safe_worker_enabled():
+    if safe_worker_enabled() or plugin_discovery_suppressed():
         return
     _join_background_discovery()
     get_plugin_manager().discover_and_load(force=force)
@@ -1094,7 +1094,7 @@ def _nowait_plugin_set(cache_field: str, live: Callable[[PluginManager], Any], p
     in_flight = t is not None and t.is_alive()
     if manager._discovered and not in_flight:
         return live(manager)
-    if in_flight:
+    if in_flight or plugin_discovery_suppressed():
         with suppress(Exception):
             blob = json.loads(_plugin_toolset_keys_cache_path().read_text(encoding="utf-8-sig"))
             values = parse(blob.get(cache_field) if cache_field else blob) if isinstance(blob, dict) else None
@@ -1102,6 +1102,17 @@ def _nowait_plugin_set(cache_field: str, live: Callable[[PluginManager], Any], p
                 return values
     discover_plugins()
     return live(manager)
+
+
+def get_known_plugin_toolset_keys_no_discovery() -> set[str]:
+    """Plugin toolset keys already live or cached on disk without triggering discovery."""
+    keys = {ts_key for ts_key, _, _ in get_plugin_toolsets()}
+    with suppress(Exception):
+        blob = json.loads(_plugin_toolset_keys_cache_path().read_text(encoding="utf-8-sig"))
+        cached = _cached_str_set(blob.get("toolset_keys")) if isinstance(blob, dict) else None
+        if cached:
+            keys |= cached
+    return keys
 
 
 def get_plugin_toolset_keys_nowait() -> set[str]:

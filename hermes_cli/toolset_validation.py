@@ -134,10 +134,19 @@ def validate_platform_toolsets(
     valid_count = 0
     for platform, raw in platform_toolsets.items():
         default = _platform_default_toolset(platform)
-        default_valid = _platform_default_is_valid(platform, default, is_valid_toolset, is_allowed_for_platform)
+        default_valid_cache: list[bool] = []
+
+        def _default_is_valid() -> bool:
+            if not default_valid_cache:
+                default_valid_cache.append(
+                    _platform_default_is_valid(platform, default, is_valid_toolset, is_allowed_for_platform)
+                )
+            return default_valid_cache[0]
+
         platform_valid_count = 0
         toolsets = parse_platform_toolsets_value(raw)
         if toolsets is None:
+            default_valid = _default_is_valid()
             if default_valid:
                 valid_count += 1
                 platform_valid_count += 1
@@ -158,8 +167,8 @@ def validate_platform_toolsets(
         for name in toolsets:
             if not isinstance(name, str) or not name:
                 continue
-            if not is_valid_toolset(name) and not is_known_platform_bundle(platform, name):
-                hint = f" — did you mean '{default}'?" if default_valid else ""
+            if not is_known_platform_bundle(platform, name) and not is_valid_toolset(name):
+                hint = f" — did you mean '{default}'?" if _default_is_valid() else ""
                 warnings.append(f"platform '{platform}' references unknown toolset '{name}'{hint}")
             elif is_allowed_for_platform(name, str(platform)):
                 valid_count += 1

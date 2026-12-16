@@ -765,7 +765,8 @@ def _migrate_to_45(config: dict[str, Any], results: dict[str, Any], quiet: bool)
     # already records `connections` (a decline) or `agent.disabled_toolsets` names it (the
     # resolver subtracts that list last, so the append would have no effect).
     from agent.skill_utils import parse_config_string_list
-    from tools.toolsets import _configurable_keys, _get_plugin_toolset_keys
+    from hermes_cli.plugins import get_known_plugin_toolset_keys_no_discovery
+    from tools.toolsets import _configurable_keys
     from hermes_cli.toolset_scope import toolset_allowed_for_platform
 
     saved = config.get("platform_toolsets")
@@ -774,8 +775,16 @@ def _migrate_to_45(config: dict[str, Any], results: dict[str, Any], quiet: bool)
     if "connections" in parse_config_string_list(_dict_at(config, "agent").get("disabled_toolsets")):
         return
     known = _dict_at(config, "known_builtin_toolsets")
-    # Same predicate the resolver uses to pick its explicit branch: any configurable or plugin key.
-    explicit_keys = _configurable_keys() | _get_plugin_toolset_keys()
+    known_plugin = _dict_at(config, "known_plugin_toolsets")
+    config_plugin_keys = {
+        str(ts) for items in known_plugin.values() if isinstance(items, list) for ts in items
+    }
+    # Count already-live and persisted plugin toolset keys without starting discovery under the
+    # migration lock, and stay pure (no disk reads) during plan_migrations().
+    plugin_keys = config_plugin_keys if _PLAN_INPUTS.get() is not None else (
+        config_plugin_keys | get_known_plugin_toolset_keys_no_discovery()
+    )
+    explicit_keys = _configurable_keys() | plugin_keys
     enabled_for: list[str] = []
     for platform, toolsets in saved.items():
         if not isinstance(toolsets, list) or "connections" in toolsets:
