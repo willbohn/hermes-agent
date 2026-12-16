@@ -238,14 +238,14 @@ def _watch_submitter(db, run_id):
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
 
-def run_worker_turns(agent, frame, history):
+def run_worker_turns(agent, frame, history, controls=None):
     from gateway.session_managed_worker import worker_turn_scope
     from gateway.session_surface import arm_surface_turn
     with worker_turn_scope(frame):
         # The agent consumes explicit one-turn attributes, not the ContextVar: arm them exactly as
         # the in-process runner does (voice route marker + surface note on the user message).
         arm_surface_turn(agent)
-        return _run_worker_turns(agent, frame, history)
+        return _run_worker_turns(agent, frame, history, controls)
 
 
 @contextlib.contextmanager
@@ -278,7 +278,7 @@ def _worker_workspace(frame):
         clear_session_vars(tokens)
 
 
-def _run_worker_turns(agent, frame, history):
+def _run_worker_turns(agent, frame, history, controls=None):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         from gateway.session_display import worker_display_kwargs
@@ -289,10 +289,12 @@ def _run_worker_turns(agent, frame, history):
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output, steer = 1, '', None
+    interrupted = False
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
         if isinstance(result, dict):
+            interrupted = result.get('interrupted') is True and controls is not None and controls.user_stop
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.
             from hermes_cli import kanban_db as kb
@@ -305,7 +307,7 @@ def _run_worker_turns(agent, frame, history):
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output, steer)
+        _record_worker_result(context, code, last_output, steer, interrupted=interrupted)
 
 
 def record_start_failure(frame, exc):
@@ -318,7 +320,7 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output, pending_steer=None):
+def _record_worker_result(context, code, last_output, pending_steer=None, *, interrupted=False):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -329,6 +331,7 @@ def _record_worker_result(context, code, last_output, pending_steer=None):
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+                 **({'interrupted': True, 'stop_cause': 'user'} if interrupted else {}),
                  'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {})},
                 run_id=context['run_id'])
 
@@ -460,7 +463,8 @@ def _run_task_turns(agent, frame, history, context):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
     def status():
-        if _holds_steer(result):  # a goal turn's claim closed under its steer: stop before another turn
+        if _holds_steer(result) or (isinstance(result, dict) and result.get('interrupted')):
+            # a goal turn's claim closed under its steer or was interrupted: stop before another turn
             return 'claim_closed'
         with connect_closing() as conn:
             return kb.goal_run_status(conn, context['task_id'], context['run_id'])

@@ -1430,10 +1430,18 @@ If the owner or managed worker disappears with an **unknown** admission while th
 interpreter the owner bound to the attempt (its `worker_bound` event) may still be
 running, the card keeps its run and claim: expired claims, stale heartbeats and
 runtime limits do not reexecute that ambiguous attempt, and an unavailable owner
-ledger also pauses reclaim. Once that bound interpreter is itself dead, nothing can
-still be running the attempt, so the crash sweep reclaims it like any dead worker:
-the run closes as crashed and the card returns to `ready` (or `review`) under the
-normal crash budget, which can re-execute effects the lost attempt already had.
+ledger also pauses reclaim. Once the bound interpreter is dead, the crash sweep
+normally closes the run as crashed and returns the card to `ready` (or `review`)
+under the normal crash budget. That can repeat effects of the lost attempt.
+
+If you **Stop** a managed turn and the bound worker reports an interruption for
+that claim and run, the claiming host waits until both the submitter and worker
+are gone. It then blocks the card for inspection without charging a crash.
+Inspect partial work before unblocking. A review attempt returns to `review`;
+repeated `needs_input` blocks still route to `triage` at the block-loop limit.
+Gateway shutdowns, restarts, a closed control pipe and exit code 130 alone do not
+count as a user Stop. They follow normal recovery.
+
 A run that never bound an interpreter is released the same way once its owner has
 settled the admission (a lost card attempt's admission settles `interrupted`):
 when every worker pid recorded for the run is dead, or, with none recorded, once

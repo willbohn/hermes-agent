@@ -257,7 +257,7 @@ class ManagedWorker:
     def control(self, frame):
         if self.closed.is_set():
             raise AuthorityRefusal('managed_worker_lost')
-        if frame == {'type': 'stop'}:
+        if frame.get('type') == 'stop':
             if self.stopped_at is None:
                 self.stopped_at = time.monotonic()
             self.stop.set()
@@ -307,7 +307,7 @@ class ManagedWorker:
     def interrupt(self, message=None):
         """The ``interrupt(message=None)`` ABI ``request_hard_interrupt`` falls back to; the worker
         takes no message, only Stop."""
-        self.control({'type': 'stop'})
+        self.control({'type': 'stop', 'cause': 'user'})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -380,7 +380,7 @@ def interrupt_managed(authority, actor, ref, generation):
         return False
     authority.authorize(actor, ref, 'session:control')
     authority.check_approval_generation(ref.session_id, generation)
-    worker.control({'type': 'stop'})
+    worker.interrupt()
     return True
 
 

@@ -1,4 +1,4 @@
-"""Read-only canonical admission fences for dispatcher reclaim paths."""
+"""Canonical admission and interruption fences for dispatcher reclaim paths."""
 import json
 from pathlib import Path
 import time
@@ -254,8 +254,53 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.error_text = f"{head} [{note}]{sep}{output}"
 
 
-def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
+def _interruption_pending(conn, task_id, runtime_check):
+    """Fence a verified interruption before signalling, then settle under the reclaim lock."""
+    result = _latest_run_event(conn, task_id, 'worker_result')
+    if result.get('interrupted') is not True or result.get('stop_cause') != 'user':
+        return False
+    from hermes_cli import kanban_db as kb
+    if not conn.in_transaction:
+        # Re-read both events and the claim together before changing the card.
+        with kb.write_txn(conn):
+            return _interruption_pending(conn, task_id, runtime_check)
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    pid, lock = bound.get('pid'), bound.get('claim_lock')
+    if (type(pid) is not int or pid <= 0 or type(result.get('pid')) is not int
+            or not isinstance(lock, str) or not lock or result.get('pid') != pid
+            or result.get('claim_lock') != lock):
+        return False
+    row = conn.execute(
+        "SELECT worker_pid, worker_started_at, block_kind, block_recurrences FROM tasks "
+        "WHERE id=? AND status='running' AND claim_lock=?",
+        (task_id, lock)).fetchone()
+    if not row:
+        return False
+    # Only the claiming host can prove both the submitter and interpreter are gone.
+    if not _host_local_lock(lock):
+        return True
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    if _worker_alive(row['worker_pid'], row['worker_started_at']):
+        return not runtime_check
+    if _worker_alive(pid, bound.get('started_at')):
+        return True
+    reason = 'Worker interrupted. Review partial work before unblocking.'
+    status, event, set_sql, params, payload = kb._route_block(
+        'needs_input', reason, kb._retry_status_for_run(conn, task_id),
+        prev_kind=row['block_kind'], prev_recurrences=row['block_recurrences'] or 0)
+    conn.execute(
+        f"UPDATE tasks SET status=?, {set_sql}, claim_lock=NULL, claim_expires=NULL, "
+        "worker_pid=NULL, worker_started_at=NULL, last_heartbeat_at=NULL WHERE id=?", (status, *params, task_id))
+    run_id = kb._end_run(conn, task_id, outcome='blocked', status='blocked', summary=reason)
+    kb._append_event(conn, task_id, event, payload, run_id=run_id)
+    return True
+
+
+def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, runtime_check=False) -> bool:
     """True when a reclaim path must leave this task alone.
+
+    Settle verified user interruptions here once both processes are dead. A live
+    submitter still goes through normal runtime enforcement and owner checks.
 
     The pause protects the effects of an attempt that may still be in flight, and stops
     holding the claim as soon as nothing can still be executing it. A run whose bound
@@ -265,6 +310,8 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
+    if _interruption_pending(conn, task_id, runtime_check):
+        return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):

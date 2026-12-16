@@ -252,6 +252,7 @@ class WorkerControls:
         self.channel, self.route = channel, route
         self.stream = stream if stream is not None else sys.stdin.buffer
         self.agent = None
+        self.user_stop = False
         self.stopped = threading.Event()
         self.finish = threading.Event()
         self.clarifications = {}
@@ -274,7 +275,10 @@ class WorkerControls:
         try:
             while True:
                 frame = read_frame(self.stream)
-                if frame == {'type': 'stop'}:
+                if frame in ({'type': 'stop'}, {'type': 'stop', 'cause': 'user'}):
+                    # Only an explicit user Stop qualifies, never shutdown or a lost pipe.
+                    if not self.stopped.is_set():
+                        self.user_stop = frame.get('cause') == 'user'
                     self.stop()
                     continue
                 if frame == {'type': 'finish'}:
@@ -488,7 +492,7 @@ def execute(frame, channel, controls_in=None):
                       getattr(agent, 'session_completion_tokens', 0) or 0)
             # Most failed results name no provider or model; the owner's error card needs the agent's.
             result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None),
-                      **run_worker_turns(agent, frame, history)}
+                      **run_worker_turns(agent, frame, history, controls)}
             turn_done.set()
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
