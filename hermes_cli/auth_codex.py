@@ -20,7 +20,7 @@ import time
 from contextlib import suppress
 from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Iterator, List, NamedTuple, Optional, Tuple
 from hermes_cli.auth_constants import (
     _decode_jwt_claims, AUTH_LOCK_TIMEOUT_SECONDS, AuthError,
     CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL,
@@ -1208,6 +1208,29 @@ def _pool_codex_credential(exclude_access_tokens: Collection[str] = ()) -> tuple
     return "", ""
 
 
+class CodexCatalogCandidate(NamedTuple):
+    """One eligible read-only Codex catalog probe target: token, its own route base URL, any
+    models permanently entitlement-benched on that pool entry, and its non-secret pool entry id."""
+
+    access_token: str
+    base_url: str
+    benched_models: frozenset[str] = frozenset()
+    credential_id: str = ""
+
+
+def _codex_entitlement_benched_models(entry: Any, now: float) -> frozenset[str]:
+    """Lowercased model slugs with an active entitlement bench on *entry*."""
+    from agent.credential_pool_model_cooldowns import is_entitlement_bench
+
+    cooldowns = getattr(entry, "model_cooldowns", None) or {}
+    return frozenset(
+        str(model).strip().lower()
+        for model, until in cooldowns.items()
+        if isinstance(model, str) and isinstance(until, (int, float))
+        and until > now and is_entitlement_bench(entry, model, float(until), now)
+    )
+
+
 def resolve_codex_catalog_credentials() -> tuple[str, str]:
     """``(access_token, base_url)`` for read-only model-catalog discovery; ``("", "")`` when none.
 
@@ -1228,6 +1251,229 @@ def resolve_codex_catalog_credentials() -> tuple[str, str]:
         if token and not _codex_access_token_is_expiring(token, 0):
             return token, _codex_pool_route_base_url(_stripped(row.get("base_url")))
     return "", ""
+
+
+def _codex_catalog_pool_rows(
+    now: float, primary_token: str = "", target_route: str = "", *, primary_expiring: bool = False,
+) -> tuple[
+    dict[tuple[str, str], frozenset[str]],
+    dict[tuple[str, tuple[str, str]], frozenset[str]],
+    list[tuple[str, str, str]],
+    set[str],
+    set[tuple[str, str]],
+]:
+    """Read-only ``(benched_by_route_token, benched_by_route_principal, eligible_or_cooling_rows,
+    ineligible_tokens, ineligible_principals)`` from ``credential_pool.openai-codex``."""
+    from agent.credential_pool import (
+        PooledCredential, STATUS_DEAD, STATUS_EXHAUSTED, _codex_principal_identity,
+    )
+    from agent.credential_pool_selection import active_exhaustion, eligible_pool_entries, sole_credential
+    from hermes_cli import auth
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    try:
+        raw_rows = list(_codex_pool_dicts(auth.read_credential_pool("openai-codex")))
+    except Exception:
+        logger.debug("Codex catalog pool read failed", exc_info=True)
+        return {}, {}, [], set(), set()
+    persisted_ids = {id(row): _stripped(row.get("id")) for row in raw_rows}
+    hydrated_pairs = sorted(
+        ((PooledCredential.from_dict("openai-codex", row), persisted_ids[id(row)]) for row in raw_rows),
+        key=lambda pair: pair[0].priority,
+    )
+    hydrated = [entry for entry, _ in hydrated_pairs]
+    entry_persisted_id = {id(entry): pid for entry, pid in hydrated_pairs}
+    benched_by_route_token: dict[tuple[str, str], frozenset[str]] = {}
+    benched_by_route_principal: dict[tuple[str, tuple[str, str]], frozenset[str]] = {}
+    for entry in hydrated:
+        tok = _stripped(entry.access_token)
+        benched = _codex_entitlement_benched_models(entry, now) if tok else frozenset()
+        if benched:
+            route = normalize_route_base_url(_codex_pool_route_base_url(_stripped(entry.base_url)))
+            benched_by_route_token[(route, tok)] = benched_by_route_token.get((route, tok), frozenset()) | benched
+            principal = _codex_principal_identity(tok)
+            if principal:
+                key = (route, principal)
+                benched_by_route_principal[key] = benched_by_route_principal.get(key, frozenset()) | benched
+
+    def _matches_target(entry: PooledCredential) -> bool:
+        if not target_route:
+            return True
+        return normalize_route_base_url(_codex_pool_route_base_url(_stripped(entry.base_url))) == target_route
+
+    def _is_perm_ineligible(entry: PooledCredential) -> bool:
+        return (
+            entry.last_status == STATUS_DEAD
+            or (entry.last_status == STATUS_EXHAUSTED and entry.last_error_reset_at is None and entry.last_status_at is None)
+        )
+
+    def _is_quota_exhausted(entry: PooledCredential) -> bool:
+        return entry.last_status == STATUS_EXHAUSTED and _is_codex_rate_limit_shaped(
+            entry.last_error_code, entry.last_error_reason,
+            entry.last_error_message, entry.failure_reason,
+        )
+
+    def _is_expiring(entry: PooledCredential) -> bool:
+        tok = _stripped(entry.access_token)
+        return not tok or auth._codex_access_token_is_expiring(tok, 0)
+
+    same_route_rows = [e for e in hydrated if _matches_target(e)]
+    sole = sole_credential(same_route_rows)
+    eligible = [
+        e for e in eligible_pool_entries(same_route_rows)
+        if not _is_perm_ineligible(e) and not _is_expiring(e)
+    ]
+    eligible_tokens = {_stripped(e.access_token) for e in eligible if _stripped(e.access_token)}
+    eligible_principals = {
+        p for e in eligible
+        if _stripped(e.access_token) and (p := _codex_principal_identity(_stripped(e.access_token))) is not None
+    }
+    ineligible_tokens: set[str] = set()
+    ineligible_principals: set[tuple[str, str]] = set()
+    for entry in same_route_rows:
+        tok = _stripped(entry.access_token)
+        if not tok:
+            continue
+        is_active_exhausted = active_exhaustion(entry, now=now, sole=sole)
+        # Dead, untimed-exhausted, and active non-quota exhaustion (e.g. 401/403 with a
+        # recent last_status_at) are always ineligible; quota-shaped cooldowns are ineligible
+        # whenever at least one healthy, unexpired same-endpoint pool row exists.
+        if not (
+            _is_perm_ineligible(entry)
+            or (is_active_exhausted and not _is_quota_exhausted(entry))
+            or (bool(eligible) and is_active_exhausted)
+        ):
+            continue
+        if tok not in eligible_tokens:
+            ineligible_tokens.add(tok)
+        principal = _codex_principal_identity(tok)
+        if principal and principal not in eligible_principals:
+            ineligible_principals.add(principal)
+
+    if eligible:
+        return benched_by_route_token, benched_by_route_principal, [
+            (_stripped(e.access_token), _codex_pool_route_base_url(_stripped(e.base_url)), entry_persisted_id.get(id(e), ""))
+            for e in eligible
+        ], ineligible_tokens, ineligible_principals
+    # Fall back to timed quota-cooling pool rows when no healthy unexpired credential remains
+    # (all accounts in usage-limit cooldown or primary itself expired/ineligible, #124510);
+    # never append a cooling sibling behind a healthy unexpired singleton credential, and never
+    # re-admit tokens or principals already marked ineligible (dead, untimed-exhausted, or
+    # active non-quota exhaustion).
+    def _is_ineligible_identity(tok: str) -> bool:
+        if tok in ineligible_tokens:
+            return True
+        principal = _codex_principal_identity(tok)
+        return principal is not None and principal in ineligible_principals
+
+    cooling_rows = [
+        e for e in same_route_rows
+        if (
+            not _is_perm_ineligible(e)
+            and not _is_expiring(e)
+            and _is_quota_exhausted(e)
+            and active_exhaustion(e, now=now, sole=sole)
+            and not _is_ineligible_identity(_stripped(e.access_token))
+        )
+    ]
+    primary_principal = _codex_principal_identity(primary_token) if primary_token and not primary_expiring else None
+    primary_unusable = primary_expiring or (
+        primary_token in ineligible_tokens
+        or (primary_principal is not None and primary_principal in ineligible_principals)
+    )
+    if primary_token and (
+        primary_unusable
+        or any(
+            _stripped(e.access_token) == primary_token
+            or (primary_principal is not None and _codex_principal_identity(_stripped(e.access_token)) == primary_principal)
+            for e in cooling_rows
+        )
+    ):
+        return benched_by_route_token, benched_by_route_principal, [
+            (_stripped(e.access_token), _codex_pool_route_base_url(_stripped(e.base_url)), entry_persisted_id.get(id(e), ""))
+            for e in cooling_rows
+        ], ineligible_tokens, ineligible_principals
+    return benched_by_route_token, benched_by_route_principal, [], ineligible_tokens, ineligible_principals
+
+
+def resolve_codex_catalog_candidates() -> list[CodexCatalogCandidate]:
+    """Eligible read-only ``(access_token, base_url, benched_models)`` targets on the active Codex
+    endpoint, in pool priority order.
+
+    Starts with the primary credential from :func:`resolve_codex_catalog_credentials` when it is not
+    expired or marked ineligible in the pool, then appends other eligible same-endpoint pool rows
+    with distinct principals/tokens so a narrower, expired, or ineligible primary account cannot
+    hide models offered by another eligible account on the same endpoint (#171024). Dead,
+    expired, exhausted/cooling (while a healthy credential exists), and different-endpoint rows are
+    excluded. Entitlement benches are aggregated per ``(normalized_route, principal)`` and applied
+    consistently to every candidate. Strictly read-only: never refreshes, locks, or writes.
+    """
+    from agent.credential_pool import _codex_principal_identity
+    from hermes_cli import auth  # call-time lookup: callers/tests patch hermes_cli.auth.*
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    primary_token, primary_base = auth.resolve_codex_catalog_credentials()
+    if not primary_token:
+        return []
+    primary_expiring = auth._codex_access_token_is_expiring(primary_token, 0)
+    target_route = normalize_route_base_url(primary_base or _codex_base_url())
+    (
+        benched_by_route_token,
+        benched_by_route_principal,
+        extras,
+        ineligible_tokens,
+        ineligible_principals,
+    ) = _codex_catalog_pool_rows(
+        time.time(), primary_token=primary_token, target_route=target_route,
+        primary_expiring=primary_expiring,
+    )
+
+    def _benched_for(tok: str, base_url: str, principal: tuple[str, str] | None) -> frozenset[str]:
+        route = normalize_route_base_url(base_url or _codex_base_url())
+        out = benched_by_route_token.get((route, tok), frozenset())
+        if principal:
+            out = out | benched_by_route_principal.get((route, principal), frozenset())
+        return out
+
+    candidates: list[CodexCatalogCandidate] = []
+    seen_tokens: set[str] = set()
+    seen_principals: set[tuple[str, str]] = set()
+    primary_principal = _codex_principal_identity(primary_token) if not primary_expiring else None
+    primary_ineligible = (
+        primary_token in ineligible_tokens
+        or (primary_principal is not None and primary_principal in ineligible_principals)
+    )
+    primary_cred_id = next((
+        cred_id for tok, row_base, cred_id in extras
+        if cred_id and (not target_route or normalize_route_base_url(row_base) == target_route)
+        and (tok == primary_token or (primary_principal is not None and _codex_principal_identity(tok) == primary_principal))
+    ), "")
+    if not primary_expiring and not primary_ineligible:
+        candidates.append(CodexCatalogCandidate(
+            primary_token, primary_base, _benched_for(primary_token, primary_base, primary_principal), primary_cred_id,
+        ))
+        seen_tokens.add(primary_token)
+        if primary_principal:
+            seen_principals.add(primary_principal)
+
+    for token, row_base, cred_id in extras:
+        if (
+            not token
+            or token in seen_tokens
+            or token in ineligible_tokens
+            or auth._codex_access_token_is_expiring(token, 0)
+        ):
+            continue
+        if target_route and normalize_route_base_url(row_base) != target_route:
+            continue
+        principal = _codex_principal_identity(token)
+        if principal and (principal in seen_principals or principal in ineligible_principals):
+            continue
+        seen_tokens.add(token)
+        if principal:
+            seen_principals.add(principal)
+        candidates.append(CodexCatalogCandidate(token, row_base, _benched_for(token, row_base, principal), cred_id))
+    return candidates
 
 
 def _login_openai_codex(args, pconfig: ProviderConfig, *, force_new_login: bool = False) -> None:

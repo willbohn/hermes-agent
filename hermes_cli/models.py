@@ -1321,24 +1321,8 @@ def _openai_discovery_base_url(provider: str) -> str:
 
 
 def _codex_catalog(normalized: str, force_refresh: bool) -> list[str]:
-    from hermes_cli.codex_models import get_codex_model_ids
-
-    # Live OAuth token so the picker matches what ChatGPT lists for this account; hardcoded
-    # catalog without a token / when unreachable. Read-only (#68004): a picker never imports,
-    # refreshes or persists a credential, so an expired stored token means the hardcoded catalog
-    # until the runtime lease refreshes it.
-    # The token and the host it is routed to come from the same resolution (#121486): a pooled
-    # gateway key is only ever sent to that gateway, never to the chatgpt.com default.
-    base_url = None
-    try:  # a usage-limit cooldown still lists models: resolve_codex_catalog_credentials
-        from hermes_cli.auth import _codex_access_token_is_expiring, resolve_codex_catalog_credentials
-
-        access_token, base_url = resolve_codex_catalog_credentials()
-        if not access_token or _codex_access_token_is_expiring(access_token, 0):
-            access_token = None
-    except Exception:
-        access_token = None
-    return get_codex_model_ids(access_token=access_token, base_url=base_url or None)
+    from hermes_cli.codex_models import get_codex_pool_model_ids  # read-only pool union (#68004, #121486, #171024)
+    return get_codex_pool_model_ids()
 
 
 def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
@@ -1767,12 +1751,13 @@ def _cache_entry(fp: str, models: list[str], at: Optional[float] = None) -> dict
 
 
 def _live_result_entry(fp: str, live: list[str], existing: Any, at: Optional[float] = None) -> Optional[dict]:
-    """Row to store for a ``provider_model_ids`` result, or ``None`` to keep *existing*: a curated
-    fallback never replaces the account's real catalog for the same credentials, and when it is
-    stored it is flagged so it expires on the short fallback TTL."""
+    """Row to store for ``provider_model_ids``, or ``None`` to keep *existing* (including fresh authoritative empty)."""
     if not isinstance(live, CuratedFallbackModels):
         return _cache_entry(fp, live, at)
-    if _cache_entry_valid(existing, fp) and not existing.get("fallback"):
+    now = time.time() if at is None else at
+    at_val = existing.get("at") if isinstance(existing, dict) and existing.get("authoritative_empty") is True else None
+    fresh_empty = isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and (now - at_val) < _PROVIDER_MODELS_CACHE_TTL
+    if _cache_entry_valid(existing, fp, allow_empty=fresh_empty) and not existing.get("fallback"):
         return None
     return {**_cache_entry(fp, live, at), "fallback": True}
 
@@ -1802,10 +1787,16 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         _swr_refresh_inflight.add(inflight_key)
 
     def _default_refresh():
+        fp_before = _credential_fingerprint(cache_key)
         live = provider_model_ids(cache_key, force_refresh=True)
+        if _credential_fingerprint(cache_key) != fp_before:
+            return None
+        if cache_key == "openai-codex" and not live:
+            from hermes_cli.codex_models import LiveCodexModels
+            if isinstance(live, LiveCodexModels):
+                return {**_cache_entry(fp_before, []), "authoritative_empty": True}
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
-            fp = _credential_fingerprint(cache_key)
-            return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key))
+            return _live_result_entry(fp_before, live or [], _load_provider_models_cache().get(cache_key))
         return None
 
     def _refresh() -> None:
@@ -2010,18 +2001,26 @@ def cached_provider_model_ids(
         return []
 
     live = provider_model_ids(normalized, force_refresh=force_refresh)
+    fp_stable = _credential_fingerprint(normalized) == fp
     if live:
         fresh = _live_result_entry(fp, live, entry, now)
-        if fresh is None:
-            # The live fetch degraded to the curated list; the account's real catalog is on disk.
+        if fresh is None:  # live fetch degraded to curated list; keep disk catalog
             return _chat_catalog_rows([model for model in (entry["models"] if entry is not None else []) if not _model_requires_account_discovery(normalized, model)])
-        _store_cache_entry(normalized, fresh)
+        if fp_stable:
+            _store_cache_entry(normalized, fresh)
         return _chat_catalog_rows(list(live))
 
+    if normalized == "openai-codex":
+        from hermes_cli.codex_models import LiveCodexModels
+        if isinstance(live, LiveCodexModels):  # authoritative empty live catalog
+            if fp_stable:
+                _store_cache_entry(normalized, {**_cache_entry(fp, [], now), "authoritative_empty": True})
+            return []
+
     if is_ollama:
-        if _ollama_native_probe_reachable():
-            # A reachable empty native catalog is authoritative; do not resurrect a stale disk catalog.
-            _store_cache_entry(normalized, _cache_entry(fp, [], now))
+        if _ollama_native_probe_reachable():  # reachable empty native catalog is authoritative
+            if fp_stable:
+                _store_cache_entry(normalized, _cache_entry(fp, [], now))
             return []
         # A failed/non-native probe is not authoritative: keep a stale catalog rather than blanking
         # the picker during a transient outage.
@@ -2549,7 +2548,7 @@ def _disk_serve_tier(entry: Any, fp: str, now: float, *, is_ollama: bool,
     short native TTL, never through the stale window."""
     if is_ollama:
         ttl_seconds = min(ttl_seconds, _OLLAMA_LOCAL_MODELS_CACHE_TTL)
-    if not _cache_entry_valid(entry, fp, allow_empty=is_ollama):
+    if not _cache_entry_valid(entry, fp, allow_empty=is_ollama or (isinstance(entry, dict) and entry.get("authoritative_empty") is True)):
         return None
     age = now - entry["at"]
     if age < (_PROVIDER_MODELS_FALLBACK_TTL if entry.get("fallback") else ttl_seconds):

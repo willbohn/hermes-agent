@@ -111,6 +111,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     choice = agent._route_pool_choice = route.pool_choice
     try:
         _rebind_fallback_credential_pool(agent, provider, model, choice.pool if choice is not None else None)
+        from agent.primary_runtime_snapshot import restore_codex_model_constraint
+        restore_codex_model_constraint(getattr(agent, "_credential_pool", None), None)
         if provider == "moa":
             from agent.moa_loop import bind_moa_runtime
             bind_moa_runtime(agent, model)
@@ -144,6 +146,12 @@ _INSTALL_ROLLBACK_FIELDS = (
     "_explicit_route_api_key", "_explicit_route_entry", "_config_context_length", "_reasoning_echo_flag",
     "_route_pool_choice", "_credential_pool", "_credential_pool_entry_id",
 )
+_MISSING = object()
+_LIVE_RUNTIME_ROLLBACK_ATTRS = (
+    "client", "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
+    "_bedrock_region", "_bedrock_guardrail_config", "_cached_system_prompt", "_route_visit",
+    "_consecutive_stale_streams", "reasoning_config", "runtime_capabilities",
+)
 
 
 def _capture_pre_swap_route(agent: Any) -> Optional[dict[str, Any]]:
@@ -157,7 +165,73 @@ def _capture_pre_swap_route(agent: Any) -> Optional[dict[str, Any]]:
         logger.debug("Could not record the pre-swap route", exc_info=True)
         return None
     fields = (*_INSTALL_ROLLBACK_FIELDS, *ROUTE_VERDICT_FIELDS)
-    return {"snapshot": snapshot, "fields": {name: getattr(agent, name, None) for name in fields}}
+    live_attrs: dict[str, Any] = {}
+    for name in _LIVE_RUNTIME_ROLLBACK_ATTRS:
+        val = getattr(agent, name, _MISSING)
+        live_attrs[name] = dict(val) if isinstance(val, dict) else val
+    return {
+        "snapshot": snapshot,
+        "fields": {name: getattr(agent, name, None) for name in fields},
+        "live_attrs": live_attrs,
+    }
+
+
+def _restore_live_pre_swap_route(agent: Any, pre_swap: dict[str, Any]) -> None:
+    """Restore a live pre-swap fallback runtime in place without rebuilding its client.
+
+    Used when a constrained Codex primary restore fails (including under persistent client-builder
+    failures): the original working fallback client was never retired, so restoring its live
+    objects, fields, and credential-pool binding succeeds independently of client reconstruction.
+    """
+    from agent.agent_runtime_helpers import _apply_primary_runtime_fields
+    rt = pre_swap["snapshot"]
+    live_attrs = pre_swap["live_attrs"]
+    saved_client = live_attrs.get("client", _MISSING)
+    cur_client = getattr(agent, "client", None)
+    if cur_client is not None and cur_client is not saved_client:
+        retire = getattr(agent, "_retire_shared_openai_client", None)
+        if callable(retire):
+            try:
+                retire(cur_client, reason="rollback_constrained_restore")
+            except Exception:  # health: allow BLE001 -- client retirement must never block fallback rollback
+                logger.debug("Could not retire abandoned primary client during fallback rollback", exc_info=True)
+    _apply_primary_runtime_fields(agent, rt)
+    agent._use_prompt_caching = rt["use_prompt_caching"]
+    agent._use_native_cache_layout = rt.get(
+        "use_native_cache_layout",
+        agent.api_mode == "anthropic_messages" and agent.provider == "anthropic",
+    )
+    if getattr(agent, "_cache_disabled", False):
+        agent._use_prompt_caching = False
+        agent._use_native_cache_layout = False
+    for name, value in live_attrs.items():
+        if value is _MISSING:
+            if hasattr(agent, name):
+                try:
+                    delattr(agent, name)
+                except AttributeError:
+                    pass
+        else:
+            setattr(agent, name, dict(value) if isinstance(value, dict) else value)
+    for name, value in pre_swap["fields"].items():
+        setattr(agent, name, value)
+    from agent.primary_runtime_snapshot import restore_codex_model_constraint
+    restore_codex_model_constraint(
+        getattr(agent, "_credential_pool", None), rt.get("codex_model_constraint"),
+    )
+    cc = getattr(agent, "context_compressor", None)
+    if cc is not None and callable(getattr(cc, "update_model", None)):
+        try:
+            cc.update_model(
+                model=rt["compressor_model"], context_length=rt["compressor_context_length"],
+                base_url=rt["compressor_base_url"], api_key=rt["compressor_api_key"],
+                provider=rt["compressor_provider"], api_mode=rt.get("compressor_api_mode", ""),
+            )
+            if getattr(agent, "_compression_feasibility_checked", False) is True:
+                from agent.conversation_compression_feasibility import revalidate_compression_feasibility
+                revalidate_compression_feasibility(agent)
+        except Exception:  # health: allow BLE001 -- compressor sync must never undo restored fallback runtime
+            logger.warning("Could not restore fallback context compressor after failed constrained restore", exc_info=True)
 
 
 def _undo_failed_install(agent: Any, pre_swap: dict[str, Any]) -> None:
@@ -173,6 +247,10 @@ def _undo_failed_install(agent: Any, pre_swap: dict[str, Any]) -> None:
         return
     for name, value in pre_swap["fields"].items():
         setattr(agent, name, value)
+    from agent.primary_runtime_snapshot import restore_codex_model_constraint
+    restore_codex_model_constraint(
+        getattr(agent, "_credential_pool", None), pre_swap["snapshot"].get("codex_model_constraint"),
+    )
 
 
 def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
@@ -218,19 +296,86 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
     rewrite_prompt_model_identity(agent, rt["model"], rt["provider"])
 
 
+def _reinstall_constrained_codex_primary(
+    agent: Any, rt: dict[str, Any], primary_provider: str, primary_model: str, matches_primary,
+    load_primary_pool, prefetched_pool, prefetched: bool,
+) -> bool:
+    """Adopt a live-verified Codex credential before committing restore; rollback to fallback on failure."""
+    from agent.primary_runtime_snapshot import restore_codex_model_constraint, select_rebound_primary_entry
+    if not callable(matches_primary):
+        return False
+    pool = getattr(agent, "_credential_pool", None)
+    if pool is None or not matches_primary(pool):
+        try:
+            pool = prefetched_pool if prefetched else (load_primary_pool() if callable(load_primary_pool) else None)
+        except Exception as exc:  # health: allow BLE001 -- pool reload failure must keep constrained primary on fallback
+            logger.warning("Restore could not reload primary credential pool for %s: %s", primary_provider, exc)
+            return False
+    if pool is None or not matches_primary(pool):
+        return False
+    pre_swap = _capture_pre_swap_route(agent)
+    if pre_swap is None:
+        return False
+    prev_constraint = getattr(pool, "_codex_model_constraint", None)
+    prev_current_id = getattr(pool, "_current_id", None)
+
+    def _restore_pool_state() -> None:
+        restore_codex_model_constraint(pool, prev_constraint)
+        if hasattr(pool, "_current_id"):
+            pool._current_id = prev_current_id
+
+    try:
+        entry = select_rebound_primary_entry(
+            agent, pool, primary_provider, primary_model, endpoint_url=rt.get("base_url") or None,
+        )
+    except Exception:  # health: allow BLE001 -- restore shared pool state when constrained selection raises
+        logger.warning("Failed to select constrained Codex primary credential; keeping fallback", exc_info=True)
+        _restore_pool_state()
+        return False
+    if entry is None or not (getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")) or not matches_primary(entry):
+        _restore_pool_state()
+        return False
+    saved_fb = (
+        getattr(agent, "_fallback_activated", False),
+        getattr(agent, "_fallback_index", 0),
+        getattr(agent, "_rate_limit_backoff_count", 0),
+    )
+    try:
+        reinstall_runtime_snapshot(agent, rt)
+        agent._credential_pool = pool
+        agent._credential_pool_entry_id = None
+        if agent._swap_credential(entry):
+            logger.info("Restore re-selected pool entry %s (%s)", getattr(entry, "id", "?"), getattr(entry, "label", "?"))
+            return True
+    except Exception:  # health: allow BLE001 -- rollback constrained primary restore on install/swap error
+        logger.warning("Failed to install constrained Codex primary credential; keeping fallback", exc_info=True)
+    _restore_live_pre_swap_route(agent, pre_swap)
+    _restore_pool_state()
+    agent._fallback_activated, agent._fallback_index, agent._rate_limit_backoff_count = saved_fb
+    return False
+
+
 def reinstall_primary_runtime(
     agent: Any, rt: dict[str, Any], primary_provider: str, primary_model: str, matches_primary,
     load_primary_pool, prefetched_pool=None, prefetched: bool = False,
-) -> None:
+) -> bool:
     """Put ``agent`` back on its ``_primary_runtime`` snapshot ``rt`` and clear the fallback state."""
     from agent.agent_runtime_helpers import _rebind_primary_credential_pool
-    reinstall_runtime_snapshot(agent, rt)
-    _rebind_primary_credential_pool(
-        agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
-    )
+    from agent.primary_runtime_snapshot import has_codex_restore_constraint
+    if has_codex_restore_constraint(rt, primary_provider):
+        if not _reinstall_constrained_codex_primary(
+            agent, rt, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched,
+        ):
+            return False
+    else:
+        reinstall_runtime_snapshot(agent, rt)
+        _rebind_primary_credential_pool(
+            agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
+        )
     from agent.route_verdicts import restore_primary_route_verdicts
     restore_primary_route_verdicts(agent, rt)
     agent._explicit_route_api_key = agent._explicit_route_entry = None
     agent._fallback_activated = False
     agent._fallback_index = 0
     agent._rate_limit_backoff_count = 0
+    return True

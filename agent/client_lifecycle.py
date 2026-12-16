@@ -1196,28 +1196,42 @@ class ClientLifecycleMixin:
             from hermes_cli.runtime_provider import pool_row_route_override
             runtime_base = pool_row_route_override("xai-oauth", runtime_base) or runtime_base
         from hermes_cli.providers import is_actual_route
-        actual_route = is_actual_route(getattr(self, "provider", ""), runtime_base)
+        runtime_base_str = str(runtime_base or "")
+        actual_route = is_actual_route(str(getattr(self, "provider", "") or ""), runtime_base_str)
         if actual_route:
             from hermes_cli.auth import normalize_actual_base_url
-            runtime_base = normalize_actual_base_url(runtime_base)
+            runtime_base = normalize_actual_base_url(runtime_base_str)
         stripped_base = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
         # Refuse BEFORE any state changes below: a refused swap must leave the agent exactly as it was.
         from hermes_cli.anon_auth import route_can_serve_model
         if not route_can_serve_model(getattr(self, "provider", None), stripped_base, getattr(self, "model", None)):
             logger.info("Credential %s skipped: its route cannot serve model %s", getattr(entry, "id", "?"), self.model)
             return False
+        pool = getattr(self, "_credential_pool", None)
+        if (
+            getattr(self, "provider", None) == "openai-codex"
+            and pool is not None
+            and getattr(pool, "_codex_model_constraint", None) is not None
+            and hasattr(pool, "_codex_entry_supports_constraint")
+            and not pool._codex_entry_supports_constraint(entry)
+        ):
+            logger.info("Credential %s skipped: unconfirmed for Codex model %s", getattr(entry, "id", "?"), getattr(self, "model", None))
+            return False
         if getattr(self, "provider", None) == "anthropic" and base_url_host_matches(str(stripped_base or ""), "azure.com"):
             from hermes_cli.runtime_provider import anthropic_foundry_entry_ok
-            if not anthropic_foundry_entry_ok(entry, stripped_base):  # an OAuth/unbound row never reaches Foundry (#154242)
+            if not anthropic_foundry_entry_ok(entry, str(stripped_base or "")):  # an OAuth/unbound row never reaches Foundry (#154242)
                 logger.info("Credential %s skipped: not a key bound to this Foundry endpoint", getattr(entry, "id", "?"))
                 return False
+        prev_api_mode = getattr(self, "api_mode", None)
+        prev_entry_id = getattr(self, "_credential_pool_entry_id", None)
+        old_key = getattr(self, "api_key", None)
+        prev_base = getattr(self, "base_url", None)
+        route_changed = normalize_route_base_url(prev_base) != normalize_route_base_url(runtime_base)
         if actual_route:
             self.api_mode = "chat_completions"
             if hasattr(self, "_transport_cache"):
                 self._transport_cache.clear()
         self._credential_pool_entry_id = getattr(entry, "id", None)
-        route_changed = normalize_route_base_url(self.base_url) != normalize_route_base_url(runtime_base)
-        old_key = getattr(self, "api_key", None)
         if self.api_mode == "anthropic_messages":
             with suppress(Exception):
                 self._anthropic_client.close()
@@ -1232,14 +1246,22 @@ class ClientLifecycleMixin:
             else:
                 _follow_swap(self, old_key, runtime_key)
             return True
+        client_kwargs: Any = getattr(self, "_client_kwargs", None)
+        prev_kwargs = dict(client_kwargs) if isinstance(client_kwargs, dict) else None
         self.api_key, self.base_url = runtime_key, stripped_base
+        # Inlined (not _sync_client_kwargs_credentials): tests call this unbound on a SimpleNamespace agent.
+        if isinstance(client_kwargs, dict):
+            client_kwargs["api_key"], client_kwargs["base_url"] = self.api_key, self.base_url
+        self._reapply_route_client_config(route_changed=route_changed)
+        if self._replace_primary_openai_client(reason="credential_rotation") is False:
+            self.api_mode, self._credential_pool_entry_id = prev_api_mode, prev_entry_id
+            self.api_key, self.base_url = old_key, prev_base
+            if isinstance(client_kwargs, dict) and prev_kwargs is not None:
+                client_kwargs.clear()
+                client_kwargs.update(prev_kwargs)
+            return False
         if not route_changed:
             _follow_swap(self, old_key, runtime_key)
-        # Inlined (not _sync_client_kwargs_credentials): tests call this unbound on a SimpleNamespace agent.
-        self._client_kwargs["api_key"] = self.api_key
-        self._client_kwargs["base_url"] = self.base_url
-        self._reapply_route_client_config(route_changed=route_changed)
-        self._replace_primary_openai_client(reason="credential_rotation")
         return True
 
     def _reapply_route_client_config(self, *, route_changed: bool) -> None:
@@ -1263,7 +1285,7 @@ class ClientLifecycleMixin:
             )
         except Exception:
             logger.debug("custom-provider TLS resolution skipped on credential rotation", exc_info=True)
-        self._apply_client_headers_for_base_url(self.base_url, apply_user_headers=not route_changed)
+        self._apply_client_headers_for_base_url(str(self.base_url or ""), apply_user_headers=not route_changed)
 
     def _anthropic_messages_create(self, api_kwargs: dict, *, client: Any = None):
         # A supplied request-local client was already refreshed in _create_request_anthropic_client.

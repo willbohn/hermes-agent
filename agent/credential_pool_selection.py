@@ -416,32 +416,38 @@ class CredentialPoolSelectionMixin:
             self._persist(  # ty: ignore[missing-attribute]
                 removed_ids=removed_ids, preserve_disk_order=not reordered and self._store_seen is None)
 
-    def select(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> Optional[PooledCredential]:
-        entry, pending_refresh = self._select_under_lock(model=model, endpoint_url=endpoint_url)
+    def select(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
+               credential_id: Optional[str] = None) -> Optional[PooledCredential]:
+        entry, pending_refresh = self._select_under_lock(
+            model=model, endpoint_url=endpoint_url, credential_id=credential_id)
+        if credential_id and pending_refresh:
+            pending_refresh = [e for e in pending_refresh if e.id == credential_id]
         if pending_refresh:
             self._refresh_pending_entries(pending_refresh)
             # Re-select now that the refreshed entries are back in the pool.
             if entry is None:
-                entry, _ = self._select_under_lock(model=model, endpoint_url=endpoint_url)
+                entry, _ = self._select_under_lock(
+                    model=model, endpoint_url=endpoint_url, credential_id=credential_id)
         if entry is not None:
             self._unmatched_rotation_streak = 0
         return entry
 
     def _select_under_lock(
         self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
+        credential_id: Optional[str] = None,
     ) -> tuple[Optional[PooledCredential], list[PooledCredential]]:
         with self._lock:
             if self._store_seen is None:
-                return self._select_unlocked(model=model, endpoint_url=endpoint_url)
+                return self._select_unlocked(model=model, endpoint_url=endpoint_url, credential_id=credential_id)
             # Refresh due tokens first (network, outside the store lock), then pick and record the pick
             # in one store transaction, so runtimes resolving at once each see the others' uses.
             self._available_entries(clear_expired=True, refresh=True, model=model)
             with self._store_synced(counters=True):
-                return self._select_unlocked(model=model, endpoint_url=endpoint_url)
+                return self._select_unlocked(model=model, endpoint_url=endpoint_url, credential_id=credential_id)
 
     def _select_unlocked(
         self, *, refresh: bool = True, count: bool = True, model: Optional[str] = None,
-        endpoint_url: Optional[str] = None,
+        endpoint_url: Optional[str] = None, credential_id: Optional[str] = None,
     ) -> tuple[Optional[PooledCredential], list[PooledCredential]]:
         """Select the best available entry; returns ``(entry, pending_refresh)``.
 
@@ -450,6 +456,8 @@ class CredentialPoolSelectionMixin:
         """
         available, pending_refresh = self._available_entries(clear_expired=True, refresh=refresh, model=model)
         available = _serving(available, endpoint_url)
+        if credential_id:
+            available = [e for e in available if e.id == credential_id]
         if not available:
             self._current_id = None
             self._log_no_available_entries()
@@ -460,8 +468,69 @@ class CredentialPoolSelectionMixin:
         self._last_no_entries_log_at = None
         return self._record_pick(self._strategy_pick(available), available, count=count), pending_refresh
 
+    def set_codex_model_constraint(self, model: Optional[str], endpoint_url: Optional[str] = None) -> None:
+        """Restrict Codex live rotation/swaps to entries proven compatible with *model* on *endpoint_url* (#171024)."""
+        normalized = str(model or "").strip()
+        self._codex_model_constraint = (
+            (normalized, (endpoint_url or "").strip() or None)
+            if (getattr(self, "provider", None) == "openai-codex" and normalized)
+            else None
+        )
+
+    def codex_entry_benched_models(self, entry: PooledCredential) -> frozenset[str]:
+        """Active entitlement-benched slugs for *entry* and any same-route/same-principal peers (#171024)."""
+        if getattr(self, "provider", None) != "openai-codex":
+            return frozenset()
+        token = (getattr(entry, "access_token", None) or getattr(entry, "runtime_api_key", None) or "").strip()
+        entry_base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or ""
+        from agent.credential_pool import _codex_principal_identity
+        from hermes_cli.auth_codex import _codex_base_url, _codex_entitlement_benched_models
+        from hermes_cli.route_identity import normalize_route_base_url
+
+        now = time.time()
+        default_route = _codex_base_url()
+        entry_route = normalize_route_base_url(entry_base or default_route)
+        principal = _codex_principal_identity(token) if token else None
+        benched: set[str] = set(_codex_entitlement_benched_models(entry, now))
+        if principal is not None:
+            with self._lock:  # ty: ignore[missing-attribute]
+                peers = list(self._entries)  # ty: ignore[missing-attribute]
+            for peer in peers:
+                peer_tok = (getattr(peer, "access_token", None) or getattr(peer, "runtime_api_key", None) or "").strip()
+                peer_base = getattr(peer, "runtime_base_url", None) or getattr(peer, "base_url", None) or ""
+                if (
+                    normalize_route_base_url(peer_base or default_route) == entry_route
+                    and _codex_principal_identity(peer_tok) == principal
+                ):
+                    benched.update(_codex_entitlement_benched_models(peer, now))
+        return frozenset(benched)
+
+    def _codex_entry_supports_constraint(
+        self,
+        entry: PooledCredential,
+        *,
+        constraint: Optional[tuple[str, Optional[str]]] = None,
+    ) -> bool:
+        """True when no Codex constraint is active or *entry*'s live catalog confirms the constrained model."""
+        active = constraint if constraint is not None else getattr(self, "_codex_model_constraint", None)
+        if not active or getattr(self, "provider", None) != "openai-codex":
+            return True
+        c_model, c_endpoint = active
+        token = (getattr(entry, "access_token", None) or getattr(entry, "runtime_api_key", None) or "").strip()
+        entry_base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or ""
+        from hermes_cli.codex_models import codex_credential_supports_model
+
+        return codex_credential_supports_model(
+            c_model, token, entry_base or None,
+            expected_base_url=c_endpoint, benched_models=self.codex_entry_benched_models(entry),
+        )
+
     def _rotate_to(
-        self, exclude_ids: frozenset = frozenset(), model: Optional[str] = None,
+        self,
+        exclude_ids: frozenset = frozenset(),
+        model: Optional[str] = None,
+        *,
+        constraint: Optional[tuple[str, Optional[str]]] = None,
     ) -> Optional[PooledCredential]:
         """The entry a rotation hands out, never one in ``exclude_ids`` (the entries it moves away from).
 
@@ -473,11 +542,22 @@ class CredentialPoolSelectionMixin:
         """
         from agent.credential_pool import _TOKENS_SINGLETON_PROVIDERS
         refreshes = self.provider in _TOKENS_SINGLETON_PROVIDERS
-        tried, refreshed_ids = set(exclude_ids), set()
+        active_constraint = (
+            (constraint if constraint is not None else getattr(self, "_codex_model_constraint", None))
+            if getattr(self, "provider", None) == "openai-codex"
+            else None
+        )
+        constraint_model = active_constraint[0] if active_constraint else None
+        effective_model = model or constraint_model
+        constraint_endpoint = active_constraint[1] if active_constraint else None
+        tried, refreshed_ids, verified_ids = set(exclude_ids), set(), set()
         while True:
             # Every pass re-reads the live rows: a row removed or benched during the refresh is never returned.
             with self._lock:
-                listed, pending = self._available_entries(clear_expired=True, model=model)
+                listed, pending = self._available_entries(clear_expired=True, model=effective_model)
+                if constraint_endpoint:
+                    listed = _serving(listed, constraint_endpoint)
+                    pending = _serving(pending, constraint_endpoint)
                 available = [e for e in listed if e.id not in tried]
                 entry = self._strategy_pick(available) if available else None
                 # Nothing usable: a cooling Codex row whose expired token the quota probe needs renewed may have
@@ -487,8 +567,11 @@ class CredentialPoolSelectionMixin:
                     self._current_id = None
                     self._log_no_available_entries()
                     return None
-                if entry is not None and (
-                        entry.id in refreshed_ids or not (refreshes and self._entry_needs_refresh(entry))):
+                needs_refresh = entry is not None and entry.id not in refreshed_ids and (
+                    refreshes and self._entry_needs_refresh(entry)
+                )
+                needs_compat = entry is not None and active_constraint is not None and entry.id not in verified_ids
+                if entry is not None and not needs_refresh and not needs_compat:
                     self._last_no_entries_log_at = None
                     entry = self._record_pick(entry, available)
                     break
@@ -496,9 +579,20 @@ class CredentialPoolSelectionMixin:
                 self._refresh_pending_entries(renew)
                 refreshed_ids.update(e.id for e in renew)
                 continue
-            if self._refresh_entry(entry, force=False) is None:
+            if needs_refresh:
+                if self._refresh_entry(entry, force=False) is None:
+                    tried.add(entry.id)
+                refreshed_ids.add(entry.id)
+                continue
+            # Live catalog check runs outside self._lock, just like OAuth refreshes.
+            if self._codex_entry_supports_constraint(entry, constraint=active_constraint):
+                verified_ids.add(entry.id)
+            else:
+                logger.info(
+                    "credential pool: skipping %s during Codex rotation (unconfirmed for model %s)",
+                    entry.label or entry.id[:8], constraint_model,
+                )
                 tried.add(entry.id)
-            refreshed_ids.add(entry.id)
         logger.info("credential pool: rotated to %s", entry.label or entry.id[:8])
         return entry
 
@@ -558,12 +652,14 @@ class CredentialPoolSelectionMixin:
         return entry
 
     def choose(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
-               as_called: AsCalled = None) -> Optional[PooledCredential]:
+               as_called: AsCalled = None, credential_id: Optional[str] = None) -> Optional[PooledCredential]:
         """The entry ``select`` would pick now, without counting it, rotating the pool, refreshing a token
         or saving anything; ``commit`` records it once its key is actually used. Under ``random`` a later
         ``select`` may pick another entry."""
         with self._lock:
             available = _serving(self._available_entries(model=model)[0], endpoint_url, as_called)
+            if credential_id:
+                available = [e for e in available if e.id == credential_id]
             return self._strategy_pick(available) if available else None
 
     def commit(self, credential_id: str, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
@@ -578,15 +674,18 @@ class CredentialPoolSelectionMixin:
             self._last_no_entries_log_at = None
             return self._record_pick(entry, available)
 
-    def peek(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> Optional[PooledCredential]:
+    def peek(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
+             credential_id: Optional[str] = None) -> Optional[PooledCredential]:
         from agent.credential_pool import credential_pool_entry_serves_endpoint
         with self._lock:  # the current entry, else the first available; with ``model``: the current one if available
             current = self._current_unlocked()
-            if current is not None and model is None and (
+            if current is not None and model is None and not credential_id and (
                 endpoint_url is None or credential_pool_entry_serves_endpoint(current, endpoint_url)
             ):
                 return current
             available = _serving(self._available_entries(model=model)[0], endpoint_url)
+            if credential_id:
+                return next((e for e in available if e.id == credential_id), None)
             return next((e for e in available if current and e.id == current.id), next(iter(available), None))
 
     def reclaim(self, credential_id: str, *, model: Optional[str] = None) -> Optional[PooledCredential]:

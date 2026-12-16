@@ -254,6 +254,7 @@ def _prompt_model_selection(
     unavailable_message: str = "", confirm_provider: str = "", confirm_base_url: str = "",
     confirm_api_key: str = "", usage=None,
     notes: Optional[dict[str, str]] = None, title: str = "Select default model:",
+    *, defer_confirm: bool = False,
 ) -> Optional[str]:
     """Interactive model picker; current_model listed first. Returns the chosen model ID or None. *title* heads
     the menu (a plugin picking a model for something other than the default says so).
@@ -271,6 +272,8 @@ def _prompt_model_selection(
     def _confirmed_selection(mid: str) -> Optional[str]:
         if not mid:
             return None
+        if defer_confirm:
+            return mid
         # Cost guard needs a known provider; id-keyed guards (data policy) always run.
         ok = _confirm_selection_guards(
             mid, provider=confirm_provider, base_url=confirm_base_url, api_key=confirm_api_key,

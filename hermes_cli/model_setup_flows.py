@@ -363,7 +363,7 @@ def _model_flow_openai_codex(config, current_model=""):
     from hermes_cli.auth import (
         get_codex_auth_status, _prompt_model_selection, _login_openai_codex, PROVIDER_REGISTRY, DEFAULT_CODEX_BASE_URL,
     )
-    from hermes_cli.codex_models import get_codex_model_ids
+    from hermes_cli.codex_models import get_codex_model_ids, get_codex_pool_model_ids
     if not _oauth_gate(
         bool(get_codex_auth_status().get("logged_in")), "OpenAI Codex", _login_openai_codex, argparse.Namespace(),
         PROVIDER_REGISTRY["openai-codex"], recheck=lambda: get_codex_auth_status().get("logged_in")):
@@ -389,12 +389,78 @@ def _model_flow_openai_codex(config, current_model=""):
             from hermes_cli.auth_codex import resolve_codex_catalog_credentials
             _codex_token, _codex_base = resolve_codex_catalog_credentials()
 
-    codex_models = get_codex_model_ids(access_token=_codex_token, base_url=_codex_base)
+    _pool_candidates = []
+    with contextlib.suppress(Exception):
+        from hermes_cli.auth_codex import resolve_codex_catalog_candidates
+        _pool_candidates = resolve_codex_catalog_candidates()
+    _codex_token_expiring = False
+    _codex_matches_pool_candidate = not _codex_token
+    if _codex_token:
+        with contextlib.suppress(Exception):
+            from hermes_cli.auth_codex import _codex_access_token_is_expiring
+            _codex_token_expiring = _codex_access_token_is_expiring(_codex_token, 0)
+        if any(c.access_token == _codex_token for c in _pool_candidates):
+            _codex_matches_pool_candidate = True
+        elif _pool_candidates:
+            with contextlib.suppress(Exception):
+                from agent.credential_pool import _codex_principal_identity
+                from hermes_cli.auth_codex import _codex_base_url
+                from hermes_cli.route_identity import normalize_route_base_url
+
+                _principal = _codex_principal_identity(_codex_token)
+                if _principal is not None:
+                    _default_route = _codex_base_url()
+                    _target_route = normalize_route_base_url(_codex_base or _default_route)
+                    _codex_matches_pool_candidate = any(
+                        normalize_route_base_url(c.base_url or _default_route) == _target_route
+                        and _codex_principal_identity(c.access_token) == _principal
+                        for c in _pool_candidates
+                    )
+    if _pool_candidates and (
+        _codex_token_expiring
+        or (
+            _codex_matches_pool_candidate
+            and (len(_pool_candidates) > 1 or any(c.benched_models for c in _pool_candidates))
+        )
+    ):
+        codex_models = get_codex_pool_model_ids()
+    else:
+        codex_models = get_codex_model_ids(access_token=_codex_token, base_url=_codex_base)
     selected = _prompt_model_selection(
         codex_models, current_model=current_model, confirm_provider="openai-codex",
-        confirm_base_url=_codex_base or DEFAULT_CODEX_BASE_URL, confirm_api_key=_codex_token or "")
-    _activate_provider_model(selected, "openai-codex", DEFAULT_CODEX_BASE_URL,
-                             f"Default model set to: {selected} (via OpenAI Codex)")
+        confirm_base_url=_codex_base or DEFAULT_CODEX_BASE_URL, confirm_api_key=_codex_token or "",
+        defer_confirm=True)
+    selected_base_url = (_codex_base or DEFAULT_CODEX_BASE_URL).rstrip("/")
+    selected_api_key = _codex_token or ""
+    selected_credential_id = ""
+    if selected:
+        from hermes_cli.auth_model_picker import _confirm_selection_guards
+        from hermes_cli.codex_models import reconcile_codex_switch_credential
+
+        _model_cfg = config.get("model") if isinstance(config, dict) else None
+        _is_app_server = (
+            isinstance(_model_cfg, dict)
+            and str(_model_cfg.get("openai_runtime") or "").strip().lower() == "codex_app_server"
+        )
+        if not _is_app_server:
+            selected_api_key, _rec_base_url, selected_credential_id, _compat_err = reconcile_codex_switch_credential(
+                selected,
+                current_token=selected_api_key,
+                current_base_url=selected_base_url,
+                recognized=selected in codex_models,
+            )
+            if _compat_err:
+                print(_compat_err)
+                return
+            selected_base_url = (_rec_base_url or selected_base_url).rstrip("/")
+        if not _confirm_selection_guards(
+            selected, provider="openai-codex", base_url=selected_base_url, api_key=selected_api_key,
+        ):
+            print("No change.")
+            return
+    _activate_kwargs = {"credential_id": selected_credential_id} if selected_credential_id else {}
+    _activate_provider_model(selected, "openai-codex", selected_base_url,
+                             f"Default model set to: {selected} (via OpenAI Codex)", **_activate_kwargs)
 
 
 def _model_flow_xai_oauth(_config, current_model="", *, args=None):

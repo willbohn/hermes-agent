@@ -826,7 +826,7 @@ class PoolKey:
 
 def choose_pool_key(pool: Optional[CredentialPool], provider: str, *, model: Optional[str] = None,
                     endpoint_url: Optional[str] = None, as_called: Any = None,
-                    mode: str = "select") -> Optional[PoolKey]:
+                    mode: str = "select", credential_id: Optional[str] = None) -> Optional[PoolKey]:
     """The key ``pool`` serves for ``provider``, taken the way a direct pick of the provider takes it:
     the pool's choice among the entries for ``endpoint_url`` (compared through ``as_called``, see
     ``credential_pool_selection.AsCalled``), the provider profile's preparation of its secret, and a
@@ -836,7 +836,8 @@ def choose_pool_key(pool: Optional[CredentialPool], provider: str, *, model: Opt
     if pool is None or not pool.has_credentials():
         return None
     model = model or None
-    where = {"endpoint_url": endpoint_url} if endpoint_url else {}  # a direct pick calls the pool exactly as before
+    where = {**({"endpoint_url": endpoint_url} if endpoint_url else {}),
+             **({"credential_id": credential_id} if credential_id else {})}  # direct picks keep exact args
     if mode == "select":
         entry = pool.select(model=model, **where)
     elif mode == "choose":
@@ -901,6 +902,76 @@ class PoolChoice:
             logger.info("Credential pool entry %s left the pool before its first request", self.picked.entry.id)
 
 
+def _resolve_pinned_codex_runtime(
+    pool: Optional[CredentialPool],
+    requested_provider: str,
+    model_cfg: dict[str, Any],
+    pinned_id: str,
+    pinned_url: Optional[str],
+    target_model: Optional[str],
+) -> dict[str, Any]:
+    """Resolve a pinned ``openai-codex`` pool ``credential_id`` strictly: return the pinned row
+    or a live-proven compatible same-endpoint sibling, else raise an account-specific ``AuthError``
+    rather than silently falling back to an incompatible account (#171024)."""
+    effective_model = _effective_model(model_cfg, target_model)
+    pinned_benched = False
+    if pool is not None and effective_model and hasattr(pool, "codex_entry_benched_models"):
+        pinned_cand = pool.peek(endpoint_url=pinned_url, credential_id=pinned_id)
+        if pinned_cand is not None:
+            benched = pool.codex_entry_benched_models(pinned_cand)
+            if benched:
+                from agent.model_metadata import _bare_codex_slug
+                from hermes_cli.codex_models import _filter_benched_models
+                slug = _bare_codex_slug(effective_model)
+                pinned_benched = bool(slug) and not _filter_benched_models([slug], benched)
+    picked = (
+        None if pinned_benched
+        else choose_pool_key(pool, "openai-codex", model=effective_model, endpoint_url=pinned_url, credential_id=pinned_id)
+    )
+    if picked is not None and credential_pool_matches_provider(
+        picked.pool, "openai-codex", base_url=_pool_entry_base_url(picked.entry)
+    ):
+        if effective_model and hasattr(picked.pool, "set_codex_model_constraint"):
+            picked.pool.set_codex_model_constraint(effective_model, pinned_url or _pool_entry_base_url(picked.entry))
+        return _resolve_runtime_from_pool_entry(
+            provider="openai-codex", entry=picked.entry, requested_provider=requested_provider,
+            model_cfg=model_cfg, pool=picked.pool, target_model=target_model,
+        )
+    if pool is not None and effective_model:
+        try:
+            from hermes_cli.codex_models import resolve_compatible_codex_catalog_credential
+
+            status, cred = resolve_compatible_codex_catalog_credential(
+                effective_model, current_token="", current_base_url=pinned_url or "", require_credential_id=True,
+            )
+        except Exception as exc:  # health: allow BLE001 -- catalog probe failure must not fall back to incompatible account
+            logger.debug("Pinned Codex replacement reconciliation failed for %s: %s", effective_model, exc)
+            status, cred = "unchanged", None
+        if status == "selected" and cred is not None and cred[2] and cred[2] != pinned_id:
+            replacement = choose_pool_key(
+                pool, "openai-codex", model=effective_model, endpoint_url=pinned_url, credential_id=cred[2],
+            )
+            if replacement is not None and credential_pool_matches_provider(
+                replacement.pool, "openai-codex", base_url=_pool_entry_base_url(replacement.entry)
+            ):
+                if hasattr(replacement.pool, "set_codex_model_constraint"):
+                    replacement.pool.set_codex_model_constraint(
+                        effective_model, pinned_url or _pool_entry_base_url(replacement.entry)
+                    )
+                return _resolve_runtime_from_pool_entry(
+                    provider="openai-codex", entry=replacement.entry, requested_provider=requested_provider,
+                    model_cfg=model_cfg, pool=replacement.pool, target_model=target_model,
+                )
+    model_label = effective_model or "openai-codex"
+    raise AuthError(
+        f"Pinned Codex account '{pinned_id}' is unavailable for model '{model_label}', "
+        "and no other eligible Codex account on this endpoint confirmed support for it. "
+        "Re-authenticate that account (`hermes auth add openai-codex`) or switch models (`/model`).",
+        provider="openai-codex",
+        code="codex_pinned_credential_unavailable",
+    )
+
+
 def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[str, Any], explicit_api_key, explicit_base_url,
                        target_model) -> Optional[dict[str, Any]]:
     """Runtime from the provider's credential pool, or None to continue down the ladder."""
@@ -919,6 +990,18 @@ def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[s
         pool = None
     if base_url_host_matches(cfg_url, "azure.com"):
         pool = anthropic_foundry_pool(pool, cfg_url)
+    pinned_id = (
+        str(model_cfg.get("credential_id") or "").strip()
+        if (
+            provider == "openai-codex"
+            and not explicit_api_key
+            and str(model_cfg.get("openai_runtime") or "").strip().lower() != "codex_app_server"
+        )
+        else ""
+    )
+    if pinned_id:
+        pinned_url = (explicit_base_url or str(model_cfg.get("base_url") or "").strip()) or None
+        return _resolve_pinned_codex_runtime(pool, requested_provider, model_cfg, pinned_id, pinned_url, target_model)
     picked = choose_pool_key(pool, provider, model=target_model)
     if picked is None:
         return None
@@ -951,6 +1034,12 @@ def _creds_fallback(api_key, explicit_base_url, base_url, expiry, expiry_key, re
 
 
 def _explicit_codex(requested_provider, model_cfg, api_key, explicit_base_url, target_model):
+    if (
+        not api_key
+        and str(model_cfg.get("credential_id") or "").strip()
+        and str(model_cfg.get("openai_runtime") or "").strip().lower() != "codex_app_server"
+    ):
+        return _resolve_from_pool("openai-codex", requested_provider, model_cfg, api_key, explicit_base_url, target_model)
     api_key, base_url, last_refresh = _creds_fallback(api_key, explicit_base_url, explicit_base_url or DEFAULT_CODEX_BASE_URL,
                                                       None, "last_refresh", resolve_codex_runtime_credentials)
     return _runtime("openai-codex", "codex_responses", base_url, api_key, source="explicit", last_refresh=last_refresh,

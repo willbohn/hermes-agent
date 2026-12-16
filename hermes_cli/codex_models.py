@@ -13,6 +13,27 @@ from hermes_cli.route_identity import normalize_route_base_url
 logger = logging.getLogger(__name__)
 
 
+_CODEX_STANDARD_272K_WINDOW = 272_000
+
+
+class LiveCodexModels(list[str]):
+    """Marker list returned when at least one live Codex /models probe answered."""
+
+    benched_models: frozenset[str] = frozenset()
+    verified_272k_models: frozenset[str] = frozenset()
+    advertised_models: Optional[frozenset[str]] = None
+
+
+def _verified_272k_slugs(windows: dict[str, tuple[object, object]]) -> frozenset[str]:
+    """Lowercased slugs whose live row explicitly publishes both windows capped at 272K."""
+    return frozenset(
+        slug.strip().lower()
+        for slug, (ctx, max_ctx) in windows.items()
+        if type(ctx) is int and type(max_ctx) is int
+        and ctx == _CODEX_STANDARD_272K_WINDOW and max_ctx == _CODEX_STANDARD_272K_WINDOW
+    )
+
+
 # Curated offline fallback (first-run, transient API failure). Only slugs the ChatGPT Codex
 # OAuth backend actually accepts: the public API's "-pro" variants and the retired slugs in
 # hermes_cli/model_retirement.py (gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex-spark) plus the
@@ -98,32 +119,47 @@ def codex_model_requires_account_discovery(model: str) -> bool:
 
 
 def codex_catalog_credential_identity() -> str:
-    """Identity of the credential live discovery would use right now, for the catalog cache key.
+    """Identity of the eligible credential set live discovery would use right now, for the catalog cache key.
 
     Access/refresh tokens rotate in place while the account-scoped catalog stays authoritative for
-    the same ChatGPT principal and route, so the key includes the principal and resolved base URL,
-    not the rotating token. An expired token is its own state (per route): ``_codex_catalog`` serves
-    the static fallback for it, and that fallback must not outlive the refresh under the healthy
-    principal's key. Opaque non-JWT tokens
-    fall back to the token itself (the caller hashes every part before anything is persisted).
+    the same ChatGPT principal and route, so each entry keys on principal and resolved base URL,
+    not the rotating token. Including every eligible same-endpoint pool candidate ensures adding,
+    removing, or disabling a sibling account invalidates cached catalogs (#171024). An expired
+    primary token with no eligible catalog candidate keeps its own ``expired\\n<route>`` state.
+    Opaque non-JWT tokens fall back to the token itself (the caller hashes every part before
+    anything is persisted).
     """
-    from hermes_cli.auth import _codex_access_token_is_expiring
-    from hermes_cli.auth_codex import resolve_codex_catalog_credentials
+    from hermes_cli import auth
+    from hermes_cli.auth_codex import _codex_base_url, resolve_codex_catalog_candidates
 
     try:
-        # Same credential _codex_catalog lists with, so a quota cooldown keeps the principal's key.
-        token, base_url = resolve_codex_catalog_credentials()
-        route = normalize_route_base_url(base_url.strip())
+        candidates = resolve_codex_catalog_candidates()
     except Exception:  # pytest seat belt: no live catalog either way
-        token = ""
-    if not token:
-        return "missing"
-    if _codex_access_token_is_expiring(token, 0):
-        return "expired\n" + route
+        logger.debug("Codex catalog candidate resolution failed for cache identity", exc_info=True)
+        candidates = []
+    if not candidates:
+        try:
+            token, base_url = auth.resolve_codex_catalog_credentials()
+            route = normalize_route_base_url(base_url.strip() or _codex_base_url())
+        except Exception:
+            logger.debug("Codex catalog fallback credential resolution failed for cache identity", exc_info=True)
+            return "missing"
+        if not token:
+            return "missing"
+        if auth._codex_access_token_is_expiring(token, 0):
+            return "expired\n" + route
+        return "ineligible\n" + route
     from agent.credential_pool import _codex_principal_identity
 
-    principal = _codex_principal_identity(token)
-    return ("/".join(principal) if principal else token) + "\n" + route
+    parts: list[str] = []
+    for candidate in candidates:
+        principal = _codex_principal_identity(candidate.access_token)
+        route = normalize_route_base_url(candidate.base_url.strip() or _codex_base_url())
+        ident = ("/".join(principal) if principal else candidate.access_token) + "\n" + route
+        if candidate.benched_models:
+            ident += "\n" + ",".join(sorted(candidate.benched_models))
+        parts.append(ident)
+    return "\0".join(parts)
 
 
 def _ranked_slugs(entries: object) -> list[str]:
@@ -168,13 +204,23 @@ def _fetch_models_from_api(access_token: str, base_url: Optional[str] = None) ->
         from agent.codex_headers import codex_account_headers
         headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
         from agent.model_metadata import fetch_codex_catalog_entries
-        entries, _status = fetch_codex_catalog_entries(
+        entries, status = fetch_codex_catalog_entries(
             lambda url: httpx.get(url, headers=headers, timeout=10), base_url=catalog_base)
     except Exception as exc:
         logger.debug("Failed to fetch Codex models from API: %s", exc)
         return []
 
-    return _finalize_codex_models(_ranked_slugs(entries), _catalog_windows(entries))
+    if status != 200 or not entries or not any(
+        isinstance(item, dict) and isinstance(item.get("slug"), str) and item["slug"].strip()
+        for item in entries
+    ):
+        return []
+    ranked = _ranked_slugs(entries)
+    windows = _catalog_windows(entries)
+    result = LiveCodexModels(_finalize_codex_models(ranked, windows))
+    result.verified_272k_models = _verified_272k_slugs(windows)
+    result.advertised_models = frozenset(m.strip().lower() for m in _add_context_variants(ranked, windows))
+    return result
 
 
 def _read_default_model(codex_home: Path) -> Optional[str]:
@@ -214,8 +260,17 @@ def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[s
     codex_home = Path(os.getenv("CODEX_HOME", "").strip() or str(Path.home() / ".codex")).expanduser()
     if access_token:
         api_models = _fetch_models_from_api(access_token, base_url=base_url)
-        if api_models:  # variants were judged against the catalog's windows; never re-add them here
-            return _add_forward_compat_models(api_models)
+        if isinstance(api_models, LiveCodexModels) or api_models:
+            from hermes_cli.chat_catalog import without_generation_models
+
+            live_result = LiveCodexModels(without_generation_models(_add_forward_compat_models(api_models)))
+            live_result.verified_272k_models = getattr(api_models, "verified_272k_models", frozenset())
+            explicit = getattr(api_models, "advertised_models", None)
+            if explicit is not None:
+                live_result.advertised_models = frozenset(
+                    m.strip().lower() for m in without_generation_models(list(explicit))
+                )
+            return live_result
     # Late: models_catalog_static builds its codex table from this module at import time.
     from hermes_cli.models_catalog_static import CuratedFallbackModels
 
@@ -228,3 +283,384 @@ def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[s
     return CuratedFallbackModels(_finalize_codex_models([
         m for m in hints
         if not codex_model_requires_account_discovery(m) and model_retirement("openai-codex", m) is None]))
+
+
+def _slug_is_benched(model_id: str, benched: frozenset[str]) -> bool:
+    if not benched:
+        return False
+    from agent.model_metadata import strip_codex_context_variant_suffix
+
+    slug_lower = model_id.strip().lower()
+    return slug_lower in benched or strip_codex_context_variant_suffix(slug_lower) in benched
+
+
+def _filter_benched_models(model_ids: list[str], benched: frozenset[str]) -> list[str]:
+    """Drop models (and their ``-900k`` aliases) permanently entitlement-benched on this credential."""
+    if not benched:
+        return model_ids
+    return [model_id for model_id in model_ids if not _slug_is_benched(model_id, benched)]
+
+
+def _universal_benched_models(bench_sets: list[frozenset[str]]) -> frozenset[str]:
+    """Slugs effectively entitlement-benched across every candidate (including base -> ``-900k``)."""
+    if not bench_sets or any(not bs for bs in bench_sets):
+        return frozenset()
+    all_mentioned = set().union(*bench_sets)
+    return frozenset(slug for slug in all_mentioned if all(_slug_is_benched(slug, bs) for bs in bench_sets))
+
+
+def _drop_superseded_synthetic_variants(model_ids: list[str], advertised: set[str]) -> list[str]:
+    """Drop synthetic ``-900k`` picker hints when explicit live catalogs advertise the base without extending it."""
+    from agent.model_metadata import CODEX_CONTEXT_VARIANT_SUFFIX, strip_codex_context_variant_suffix
+
+    out: list[str] = []
+    for model_id in model_ids:
+        slug_lower = model_id.strip().lower()
+        if (
+            slug_lower.endswith(CODEX_CONTEXT_VARIANT_SUFFIX)
+            and slug_lower not in advertised
+            and strip_codex_context_variant_suffix(slug_lower) in advertised
+        ):
+            continue
+        out.append(model_id)
+    return out
+
+
+def get_codex_pool_model_ids() -> list[str]:
+    """Available Codex model IDs across all eligible same-endpoint pool credentials (#171024).
+
+    Each credential queries its own route and judges ``-900k`` eligibility strictly from its own
+    catalog windows; live listings are unioned in pool priority order without mutating credentials
+    or global priority. Falls back to offline hints when no live catalog answers.
+    """
+    try:
+        from hermes_cli.auth_codex import resolve_codex_catalog_candidates
+        candidates = resolve_codex_catalog_candidates()
+    except Exception:
+        logger.debug("Codex catalog candidate resolution failed; falling back to offline hints", exc_info=True)
+        candidates = []
+    if not candidates:
+        return get_codex_model_ids(access_token=None, base_url=None)
+    if len(candidates) == 1 and not candidates[0].benched_models:
+        only = candidates[0]
+        return get_codex_model_ids(access_token=only.access_token, base_url=only.base_url or None)
+    live_answered = False
+    merged: list[str] = []
+    seen: set[str] = set()
+    verified_272k: set[str] = set()
+    non_272k_seen: set[str] = set()
+    advertised_union: set[str] = set()
+    for candidate in candidates:
+        api_models = _fetch_models_from_api(candidate.access_token, base_url=candidate.base_url or None)
+        if not (isinstance(api_models, LiveCodexModels) or api_models):
+            continue
+        live_answered = True
+        api_272k = getattr(api_models, "verified_272k_models", frozenset())
+        api_advertised = _strict_advertised_codex_models(api_models, candidate.benched_models)
+        advertised_union.update(api_advertised)
+        for model_id in _filter_benched_models(_add_forward_compat_models(api_models), candidate.benched_models):
+            slug_lower = model_id.strip().lower()
+            if slug_lower in api_272k:
+                verified_272k.add(slug_lower)
+            elif slug_lower in api_advertised:
+                non_272k_seen.add(slug_lower)
+            if model_id not in seen:
+                seen.add(model_id)
+                merged.append(model_id)
+    universal_benched = _universal_benched_models([c.benched_models for c in candidates])
+    if live_answered:
+        from hermes_cli.chat_catalog import without_generation_models
+
+        live_result = LiveCodexModels(
+            without_generation_models(_drop_superseded_synthetic_variants(merged, advertised_union))
+        )
+        live_result.benched_models = universal_benched
+        live_result.verified_272k_models = frozenset(verified_272k - non_272k_seen)
+        live_result.advertised_models = frozenset(advertised_union)
+        return live_result
+    fallback = get_codex_model_ids(access_token=None, base_url=None)
+    if universal_benched:
+        from hermes_cli.chat_catalog import without_generation_models
+        from hermes_cli.models_catalog_static import CuratedFallbackModels
+
+        class _BenchedFallbackModels(CuratedFallbackModels):
+            benched_models: frozenset[str] = frozenset()
+
+        filtered = without_generation_models(_filter_benched_models(list(fallback), universal_benched))
+        result = _BenchedFallbackModels(filtered)
+        result.benched_models = universal_benched
+        return result
+    return fallback
+
+
+def _strict_advertised_codex_models(api_models: list[str], benched_models: frozenset[str]) -> set[str]:
+    """Models explicitly advertised by a live account catalog (excluding synthetic forward-compat hints)."""
+    from hermes_cli.chat_catalog import without_generation_models
+
+    explicit = getattr(api_models, "advertised_models", None)
+    raw_models = list(explicit) if explicit is not None else list(api_models)
+    filtered = without_generation_models(_filter_benched_models(raw_models, benched_models))
+    return {m.strip().lower() for m in filtered}
+
+
+def codex_credential_supports_model(
+    model: str,
+    access_token: str,
+    base_url: Optional[str] = None,
+    *,
+    expected_base_url: Optional[str] = None,
+    benched_models: frozenset[str] = frozenset(),
+) -> bool:
+    """True only when *access_token* proves live catalog support for *model* on the expected endpoint (#171024)."""
+    from agent.model_metadata import _bare_codex_slug
+    from hermes_cli.auth_codex import _codex_base_url
+
+    target_slug = _bare_codex_slug(model)
+    token = (access_token or "").strip()
+    if not target_slug or not token:
+        return False
+    default_route = _codex_base_url()
+    cand_route = normalize_route_base_url(base_url or default_route)
+    if expected_base_url and cand_route != normalize_route_base_url(expected_base_url):
+        return False
+    if benched_models and not _filter_benched_models([target_slug], benched_models):
+        return False
+    api_models = _fetch_models_from_api(token, base_url=base_url or None)
+    if not (isinstance(api_models, LiveCodexModels) or api_models):
+        return False
+    return target_slug in _strict_advertised_codex_models(api_models, benched_models)
+
+
+def _same_route_codex_pool_ids(target_route: str, default_route: str) -> set[str]:
+    """All persisted Codex pool row IDs targeting *target_route* (including cooling/unprobed rows)."""
+    try:
+        from hermes_cli.auth import read_credential_pool
+
+        rows = read_credential_pool("openai-codex")
+    except Exception:
+        logger.debug("Could not inspect Codex pool rows for %s", target_route, exc_info=True)
+        return set()
+    ids: set[str] = set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        row_id = str(row.get("id") or "").strip()
+        if not row_id:
+            continue
+        if normalize_route_base_url(str(row.get("base_url") or "").strip() or default_route) == target_route:
+            ids.add(row_id)
+    return ids
+
+
+def _find_current_codex_candidate(
+    same_route_candidates: list,
+    target_route: str,
+    default_route: str,
+    resolved_tok: str,
+    session_tok: str,
+):
+    """Identify the active same-route candidate, preferring *session_tok* when present."""
+    from agent.credential_pool import _codex_principal_identity
+
+    def _matches(cand, tok: str, principal: Optional[tuple[str, str]]) -> bool:
+        if not tok:
+            return False
+        if cand.access_token == tok:
+            return True
+        cand_route = normalize_route_base_url(cand.base_url or default_route)
+        return (
+            principal is not None
+            and cand_route == target_route
+            and _codex_principal_identity(cand.access_token) == principal
+        )
+
+    if session_tok:
+        session_principal = _codex_principal_identity(session_tok)
+        session_cand = next((c for c in same_route_candidates if _matches(c, session_tok, session_principal)), None)
+        if session_cand is not None:
+            return session_tok, session_cand
+    resolved_principal = _codex_principal_identity(resolved_tok) if resolved_tok else None
+    resolved_cand = next((c for c in same_route_candidates if _matches(c, resolved_tok, resolved_principal)), None)
+    return resolved_tok, resolved_cand
+
+
+def _candidate_model_support(cand, target_slug: str) -> tuple[Optional[bool], bool]:
+    """Return ``(explicitly_supported, synthetic_hint)`` for *target_slug* on *cand*."""
+    if cand.benched_models and not _filter_benched_models([target_slug], cand.benched_models):
+        return False, False
+    api_models = _fetch_models_from_api(cand.access_token, base_url=cand.base_url or None)
+    if not (isinstance(api_models, LiveCodexModels) or api_models):
+        return None, False
+    if target_slug in _strict_advertised_codex_models(api_models, cand.benched_models):
+        return True, False
+    from hermes_cli.chat_catalog import without_generation_models
+
+    synthetic = {
+        m.strip().lower()
+        for m in without_generation_models(
+            _filter_benched_models(_add_forward_compat_models(api_models), cand.benched_models)
+        )
+    }
+    return False, target_slug in synthetic
+
+
+def _probe_codex_candidates_for_model(
+    same_route_candidates: list,
+    target_slug: str,
+    current_cand,
+) -> tuple[Optional[bool], list, set[str], bool, bool]:
+    any_live_answered = False
+    any_synthetic_hint = False
+    current_offers: Optional[bool] = None
+    proven_cands = []
+    proven_ids: set[str] = set()
+    for cand in same_route_candidates:
+        offers, synthetic_hint = _candidate_model_support(cand, target_slug)
+        if cand is current_cand:
+            current_offers = offers
+        if offers is True:
+            proven_cands.append(cand)
+            cand_id = getattr(cand, "credential_id", "")
+            if cand_id:
+                proven_ids.add(cand_id)
+        elif offers is False:
+            any_live_answered = True
+            if synthetic_hint:
+                any_synthetic_hint = True
+    return current_offers, proven_cands, proven_ids, any_live_answered, any_synthetic_hint
+
+
+def resolve_compatible_codex_catalog_credential(
+    model: str,
+    *,
+    current_token: str = "",
+    current_base_url: str = "",
+    session_token: str = "",
+    session_base_url: str = "",
+    require_credential_id: bool = False,
+) -> tuple[str, Optional[tuple[str, str, str]]]:
+    """Check whether *current_token* supports *model* on the active Codex endpoint, or find an
+    eligible same-endpoint pool candidate whose live catalog advertises *model* (#171024).
+
+    Returns ``(status, credential)`` where ``credential`` is ``(access_token, base_url, credential_id)``
+    and ``status`` is:
+    - ``"unchanged"``: *current_token* already offers *model*, or no live catalog proved
+      incompatibility (offline / no pool candidates); ``credential`` still carries the non-secret
+      ``credential_id`` whenever ordinary pool selection cannot guarantee compatibility across all
+      same-endpoint pool accounts (even if the compatible account is currently first).
+    - ``"selected"``: another eligible same-endpoint pool candidate offers *model*; caller
+      adopts ``(access_token, base_url, credential_id)`` without changing global pool priority.
+    - ``"incompatible"``: live catalog(s) answered on this endpoint and none of the eligible
+      candidates advertise *model*.
+    """
+    from agent.model_metadata import _bare_codex_slug
+    from hermes_cli.auth_codex import (
+        _codex_access_token_is_expiring,
+        _codex_base_url,
+        resolve_codex_catalog_candidates,
+    )
+
+    target_slug = _bare_codex_slug(model)
+    if not target_slug:
+        return "unchanged", None
+    try:
+        candidates = resolve_codex_catalog_candidates()
+    except Exception:
+        logger.debug("Codex catalog candidate resolution failed during switch credential check", exc_info=True)
+        return "unchanged", None
+    if not candidates:
+        return "unchanged", None
+
+    default_route = _codex_base_url()
+    resolved_tok = (current_token or "").strip()
+    target_route = normalize_route_base_url(current_base_url or default_route)
+    session_tok = (
+        (session_token or "").strip()
+        if (not session_base_url or normalize_route_base_url(session_base_url) == target_route)
+        else ""
+    )
+    same_route_candidates = [
+        c for c in candidates if normalize_route_base_url(c.base_url or default_route) == target_route
+    ]
+    if not same_route_candidates:
+        return "unchanged", None
+
+    current_tok, current_cand = _find_current_codex_candidate(
+        same_route_candidates, target_route, default_route, resolved_tok, session_tok
+    )
+    current_offers, proven_cands, proven_ids, any_live_answered, any_synthetic_hint = (
+        _probe_codex_candidates_for_model(same_route_candidates, target_slug, current_cand)
+    )
+
+    same_route_pool_ids = _same_route_codex_pool_ids(target_route, default_route)
+    all_pool_compatible = (
+        not require_credential_id
+        and (len(same_route_pool_ids) <= 1 or same_route_pool_ids.issubset(proven_ids))
+    )
+
+    if current_cand is not None and current_offers is True:
+        cand_id = getattr(current_cand, "credential_id", "")
+        pin_id = "" if all_pool_compatible else cand_id
+        if current_cand.access_token != current_tok and _codex_access_token_is_expiring(current_tok, 0):
+            return "selected", (current_cand.access_token, current_cand.base_url or default_route, pin_id)
+        if pin_id or current_tok != resolved_tok:
+            return "unchanged", (current_tok, current_base_url or current_cand.base_url or default_route, pin_id)
+        return "unchanged", None
+
+    if proven_cands:
+        chosen = proven_cands[0]
+        pin_id = "" if all_pool_compatible else getattr(chosen, "credential_id", "")
+        return "selected", (chosen.access_token, chosen.base_url or default_route, pin_id)
+
+    if current_cand is not None and current_offers is None:
+        cand_id = getattr(current_cand, "credential_id", "")
+        if cand_id and not all_pool_compatible:
+            if current_cand.access_token != current_tok and _codex_access_token_is_expiring(current_tok, 0):
+                return "selected", (current_cand.access_token, current_cand.base_url or default_route, cand_id)
+            return "unchanged", (current_tok, current_base_url or current_cand.base_url or default_route, cand_id)
+        if any_live_answered and not all_pool_compatible:
+            return "incompatible", None
+        if current_tok != resolved_tok:
+            return "unchanged", (current_tok, current_base_url or current_cand.base_url or default_route, "")
+        return "unchanged", None
+    if any_synthetic_hint and not require_credential_id and len(same_route_pool_ids) <= 1 and len(same_route_candidates) == 1:
+        if current_cand is not None and current_tok != resolved_tok:
+            return "unchanged", (current_tok, current_base_url or current_cand.base_url or default_route, "")
+        return "unchanged", None
+    return ("incompatible", None) if any_live_answered else ("unchanged", None)
+
+
+def reconcile_codex_switch_credential(
+    model: str,
+    *,
+    current_token: str = "",
+    current_base_url: str = "",
+    session_token: str = "",
+    session_base_url: str = "",
+    recognized: bool = False,
+) -> tuple[str, str, str, str]:
+    """Return ``(api_key, base_url, credential_id, error_message)`` for an ``openai-codex`` switch (#171024)."""
+    from agent.model_metadata import CODEX_CONTEXT_VARIANT_SUFFIX
+
+    status, cred = resolve_compatible_codex_catalog_credential(
+        model,
+        current_token=current_token,
+        current_base_url=current_base_url,
+        session_token=session_token,
+        session_base_url=session_base_url,
+    )
+    if status == "selected" and cred is not None:
+        return cred[0], cred[1], cred[2], ""
+    if status == "unchanged" and cred is not None:
+        return cred[0] or current_token, current_base_url or cred[1], cred[2], ""
+    if status == "incompatible" and (
+        recognized or model.strip().lower().endswith(CODEX_CONTEXT_VARIANT_SUFFIX)
+    ):
+        return (
+            current_token,
+            current_base_url,
+            "",
+            f"Model `{model}` could not be matched to an eligible Codex account credential "
+            "on this endpoint — no eligible account catalog confirmed support for it.",
+        )
+    return current_token, current_base_url, "", ""

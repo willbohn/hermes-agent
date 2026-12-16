@@ -312,6 +312,42 @@ def apply_daybreak(agent: Any, overrides: dict[str, Any]) -> None:
     overrides["extra_body"] = extra_body
 
 
+def _extended_context_tokens(access_token: Any, base: str, base_model: str) -> list[str]:
+    """Tokens to consult for :func:`extended_context_window`.
+
+    An explicit non-empty credential stays strictly scoped to that single credential (returning
+    ``[]`` if it is not a usable ChatGPT OAuth JWT rather than consulting unrelated pool accounts).
+    When omitted (picker-level lookup), eligible same-endpoint pool candidates are consulted in
+    primary-first, then pool priority order so a narrower primary account does not hide an
+    extended window offered by another eligible account on the same endpoint (#171024).
+    """
+    from agent import model_metadata as metadata
+    from hermes_cli.auth_constants import _decode_jwt_claims
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    if isinstance(access_token, str) and access_token.strip():
+        return [access_token] if _decode_jwt_claims(access_token) else []
+    target_route = normalize_route_base_url(base)
+    base_lower = metadata._bare_codex_slug(base_model).strip().lower()
+    tokens: list[str] = []
+    try:
+        from hermes_cli.auth_codex import _codex_base_url, resolve_codex_catalog_candidates
+        for candidate in resolve_codex_catalog_candidates():
+            if not _decode_jwt_claims(candidate.access_token):
+                continue
+            cand_route = normalize_route_base_url(candidate.base_url or _codex_base_url())
+            if target_route and cand_route and cand_route != target_route:
+                continue
+            if base_lower in candidate.benched_models or f"{base_lower}-900k" in candidate.benched_models:
+                continue
+            tokens.append(candidate.access_token)
+    except Exception:
+        logger.debug("Codex catalog candidate lookup failed for extended_context_window", exc_info=True)
+        fallback = _account_catalog_token(access_token)
+        return [fallback] if fallback else []
+    return tokens
+
+
 def extended_context_window(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> int | None:
     """The budget a ``-900k`` pick resolves to on this account (the picker's toggle label), or None when this
     account's catalog gives it no larger window than the base, the route is not the subscription, or it is unread."""
@@ -323,13 +359,17 @@ def extended_context_window(model: Any, *, provider: Any = None, base_url: Any =
         return None
     if not str(model or "").lower().endswith(metadata.CODEX_CONTEXT_VARIANT_SUFFIX):
         return None
-    token = _account_catalog_token(access_token)
-    if token is None:
+    base_model = metadata.strip_codex_context_variant_suffix(str(model))
+    tokens = _extended_context_tokens(access_token, base, base_model)
+    if not tokens:
         return None
-    # This account's own catalog entry only: a window above the base's is what the opt-in really buys here.
-    ctx, source = metadata._resolve_codex_oauth_context_length_with_source(str(model), token, base)
-    base_ctx, _ = metadata._resolve_codex_oauth_context_length_with_source(metadata.strip_codex_context_variant_suffix(str(model)), token, base)
-    return ctx if source in {"live", "memory"} and ctx and base_ctx and ctx > base_ctx else None
+    for token in tokens:
+        # Each account's own catalog entry only: a window above the base's is what the opt-in really buys here.
+        ctx, source = metadata._resolve_codex_oauth_context_length_with_source(str(model), token, base)
+        base_ctx, _ = metadata._resolve_codex_oauth_context_length_with_source(base_model, token, base)
+        if source in {"live", "memory"} and ctx and base_ctx and ctx > base_ctx:
+            return ctx
+    return None
 
 
 def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:

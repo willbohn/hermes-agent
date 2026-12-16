@@ -16,7 +16,7 @@ URL), never raw spellings. ``ollama``/``vllm`` resolve to ``custom``, ``deep-inf
 # - credentials (api_key, api, api_key_from, key_env, api_key_env): a key authenticates only the
 #   endpoint that issued it, and sending it anywhere else leaks it.
 ROUTE_BOUND_KEYS = ('provider', 'base_url', 'api_mode', 'context_length',
-                    'api_key', 'api', 'api_key_from', 'key_env', 'api_key_env')
+                    'api_key', 'api', 'api_key_from', 'key_env', 'api_key_env', 'credential_id')
 
 
 def _named_entry(name: str, config: dict) -> dict | None:

@@ -39,7 +39,7 @@ from agent.provider_error_resets import (
 )
 from agent.retry_utils import reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
-from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
+from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, codex_restore_gate_blocks, has_codex_restore_constraint, live_pool_entry, select_rebound_primary_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
 logger = logging.getLogger(__name__)
@@ -839,7 +839,7 @@ def _primary_reset_gate_blocks(agent, rt, primary_provider, primary_runtime_base
     prefetched_pool, prefetched = None, False
     try:
         pool = getattr(agent, "_credential_pool", None)
-        if not matches_primary(pool):
+        if pool is None or not matches_primary(pool):
             prefetched_pool = pool = load_primary_pool()
             prefetched = True
         primary_model = str(rt.get("model") or "").strip()
@@ -854,8 +854,12 @@ def _primary_reset_gate_blocks(agent, rt, primary_provider, primary_runtime_base
                     agent.model,
                 )
             return True, prefetched_pool, prefetched
+        if codex_restore_gate_blocks(pool, rt, primary_provider, primary_model, primary_runtime_base_url):
+            return True, prefetched_pool, prefetched
     except Exception:
         logger.debug("Reset-aware restore gate failed; falling back to per-turn retry", exc_info=True)
+        if has_codex_restore_constraint(rt, primary_provider):
+            return True, prefetched_pool, prefetched
     return False, prefetched_pool, prefetched
 
 
@@ -868,7 +872,7 @@ def _restore_runtime_capabilities(agent, rt: dict[str, Any]) -> None:
         logger.warning("Ignoring malformed runtime capabilities snapshot")
 
 
-def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched) -> None:
+def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched) -> bool:
     """Rebind and re-select the primary credential pool after a fallback turn. A cross-provider
     fallback attaches its own pool, which would trip the provider-mismatch guard on the next
     401/429: reload the primary pool, else clear it. The snapshot api_key may be stale after rotation;
@@ -876,36 +880,25 @@ def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matc
     pool = getattr(agent, "_credential_pool", None)
     pool_provider = str(getattr(pool, "provider", "") or "").strip().lower()
     if pool is not None and pool_provider and not matches_primary(pool):
-        agent._credential_pool = None
-        agent._credential_pool_entry_id = None
+        agent._credential_pool = agent._credential_pool_entry_id = None
         try:
             # Reuse the pool the reset-aware gate already loaded (avoids a second auth.json read).
             agent._credential_pool = prefetched_pool if prefetched else load_primary_pool()
         except Exception as exc:
-            logger.warning(
-                "Restore could not reload primary credential pool for %s: %s", primary_provider, exc
-            )
+            logger.warning("Restore could not reload primary credential pool for %s: %s", primary_provider, exc)
     agent._credential_pool_entry_id = None
-    pool = getattr(agent, "_credential_pool", None)
-    entry = pool.select(model=primary_model or None, endpoint_url=getattr(agent, "base_url", None) or None) if pool is not None and pool.has_available(model=primary_model or None) else None
+    entry = select_rebound_primary_entry(agent, getattr(agent, "_credential_pool", None), primary_provider, primary_model)
     if entry is None or not (getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")):
-        return
+        return False
     if matches_primary(entry):
-        # _swap_credential rebuilds the client and reapplies base-url-scoped headers.
         # ``_swap_credential`` rebuilds the OpenAI/Anthropic client, reapplies base-url-scoped headers, and
         # carries the accumulated base_url / OAuth-detection fixes (#33163).
-        agent._swap_credential(entry)
-        logger.info(
-            "Restore re-selected pool entry %s (%s)",
-            getattr(entry, "id", "?"), getattr(entry, "label", "?"),
-        )
-    else:
-        logger.info(
-            "Restore skipped pool entry %s (%s): provider %s does not match primary provider %s",
-            getattr(entry, "id", "?"), getattr(entry, "label", "?"),
-            str(getattr(entry, "provider", "") or "").strip().lower() or "?",
-            primary_provider or "?",
-        )
+        if agent._swap_credential(entry):
+            logger.info("Restore re-selected pool entry %s (%s)", getattr(entry, "id", "?"), getattr(entry, "label", "?"))
+            return True
+        return False
+    logger.info("Restore skipped pool entry %s (%s): provider %s does not match primary provider %s", getattr(entry, "id", "?"), getattr(entry, "label", "?"), str(getattr(entry, "provider", "") or "").strip().lower() or "?", primary_provider or "?")
+    return False
 
 
 def _primary_quota_reopened_early(agent, primary_provider, primary_model, matches_primary, load_primary_pool, endpoint_url) -> bool:
@@ -993,9 +986,10 @@ def restore_primary_runtime(agent) -> bool:
     provider_fallback_active = bool(getattr(agent, "_provider_fallback_active", False))
     try:
         from agent.route_binding import reinstall_primary_runtime
-        reinstall_primary_runtime(
+        if not reinstall_primary_runtime(
             agent, rt, primary_provider, primary_model, _matches_primary, _load_primary_pool, prefetched_pool, prefetched,
-        )
+        ):
+            return False
         logger.info("Primary runtime restored for new turn: %s (%s)", agent.model, agent.provider)
         agent._provider_fallback_active = False
         agent._provider_fallback_route = None
@@ -1788,6 +1782,8 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
                 "continuing without pool rotation this turn", new_provider, _pool_exc,
             )
     _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm)
+    if hasattr(pool := getattr(agent, "_credential_pool", None), "set_codex_model_constraint"):
+        pool.set_codex_model_constraint(None)
     sync_credential_pool_entry_id(agent)
 
 

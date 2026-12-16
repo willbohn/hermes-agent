@@ -129,7 +129,8 @@ def _finish_model(selected, provider: str, done: str, *, no_change: str = "No ch
 
 
 def _activate_provider_model(selected, provider_id: str, base_url: str, done: str,
-                             no_change: str | None = "No change.") -> None:
+                             no_change: str | None = "No change.",
+                             *, credential_id: str = "") -> None:
     """OAuth-provider persist: model choice + ``_update_config_for_provider`` (which owns
     the auth-state bookkeeping), then *done*; *no_change* (``None`` = silent) otherwise."""
     from hermes_cli.auth import _save_model_choice, _update_config_for_provider
@@ -138,7 +139,10 @@ def _activate_provider_model(selected, provider_id: str, base_url: str, done: st
             print(no_change)
         return
     _save_model_choice(selected)
-    _update_config_for_provider(provider_id, base_url)
+    if credential_id:
+        _update_config_for_provider(provider_id, base_url, credential_id=credential_id)
+    else:
+        _update_config_for_provider(provider_id, base_url)
     print(done)
 
 

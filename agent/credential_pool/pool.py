@@ -358,6 +358,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # the caller's 401 retry loop runs unbounded. Reset when a real entry is identified or an escape path returns
         # None.
         self._unmatched_rotation_streak: int = 0
+        # Optional strict Codex model-compatibility gate ``(model, endpoint_url)`` for pinned sessions (#171024).
+        self._codex_model_constraint: Optional[tuple[str, Optional[str]]] = None
 
     # ---- read accessors ---------------------------------------------------
 

@@ -168,7 +168,8 @@ async def prepare_model(authority, live, payload, prepared):
     # whose base_url moved is another): the key survives only while it still authenticates the route
     # the session runs now and the pick stays on that route.
     key = route_launch_key(authority, old, config)
-    if key is None or not bound_route_holds(config.get('model'), config, frozen['model'], config):
+    if (key is None or not bound_route_holds(config.get('model'), config, frozen['model'], config)
+            or (result.target_provider == 'openai-codex' and result.api_key and key != result.api_key)):
         policy = replace(policy, credential_ref=None)
         key = None
     policy = bind_launch_key(authority, prepared['snapshot']['receipt']['session_id'], policy, key,

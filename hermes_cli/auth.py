@@ -2237,7 +2237,7 @@ def resolve_external_process_provider_credentials(provider_id: str, *, login: Li
 
 def _update_config_for_provider(
     provider_id: str, inference_base_url: str, default_model: Optional[str] = None,
-    *, clear_default: bool = False) -> Path:
+    *, clear_default: bool = False, credential_id: Optional[str] = None) -> Path:
     """Update config.yaml and auth.json to reflect the active provider.
 
     *default_model*, when given, is written as ``model.default`` in the same step so the gateway
@@ -2265,11 +2265,11 @@ def _update_config_for_provider(
     else:
         model_cfg.pop("base_url", None)  # clear stale base_url when switching providers
 
-    # Built-in providers resolve credentials from env/auth state, not inline model.api_key left
-    # over from a previous custom provider.
+    # Built-in providers resolve credentials from env/auth state, not inline model.api_key.
     from hermes_cli.config import clear_model_endpoint_credentials
     clear_model_endpoint_credentials(model_cfg)
-
+    if credential_id and str(credential_id).strip():
+        model_cfg["credential_id"] = str(credential_id).strip()
     # An OpenRouter-formatted default like "anthropic/claude-opus-4.6" fails on direct-API
     # providers.
     if default_model:

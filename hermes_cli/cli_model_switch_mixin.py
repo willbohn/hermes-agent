@@ -912,6 +912,15 @@ class CLIModelSwitchMixin:
                     _rollback_model_switch(self, snapshot, previous_agent)
                     _cprint(f"  {t('cli.model.switch_cancelled')}")
                     return False
+                if result.target_provider == "openai-codex" and getattr(result, "credential_id", ""):
+                    agent = getattr(self, "agent", None)
+                    pool = getattr(agent, "_credential_pool", None)
+                    if pool is not None and hasattr(pool, "set_codex_model_constraint"):
+                        pool.set_codex_model_constraint(result.new_model, result.base_url or getattr(agent, "base_url", None))
+                        primary_rt = getattr(agent, "_primary_runtime", None)
+                        if isinstance(primary_rt, dict):
+                            primary_rt["codex_model_constraint"] = getattr(pool, "_codex_model_constraint", None)
+                            primary_rt["codex_pinned_credential_id"] = result.credential_id
         except Exception as exc:
             _rollback_model_switch(self, snapshot, previous_agent)
             if str(exc) == "launch_credentials_unavailable":

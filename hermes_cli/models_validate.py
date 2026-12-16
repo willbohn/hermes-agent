@@ -455,20 +455,69 @@ def _validate_static_catalog(req: _Request) -> Optional[dict[str, Any]]:
     Returns None (fall through) when the catalog is empty."""
     catalog = _static_catalog(req.normalized)
     if req.normalized == "openai-codex":
-        from agent.model_metadata import CODEX_CONTEXT_VARIANT_SUFFIX, is_codex_context_variant
+        from agent.model_metadata import (
+            _CODEX_OAUTH_CONTEXT_FALLBACK,
+            CODEX_CONTEXT_VARIANT_SUFFIX,
+            _bare_codex_slug,
+            is_codex_context_variant,
+            strip_codex_context_variant_suffix,
+        )
+        from hermes_cli.codex_models import LiveCodexModels
+
+        is_live_codex = isinstance(catalog, LiveCodexModels)
+        if is_live_codex and not catalog:
+            return _reject(
+                f"Model `{req.requested}` is not available on `openai-codex` — no eligible models "
+                "remain in your active Codex account catalog(s) after entitlement filtering."
+            )
+
+        # Reject slugs (and their `-900k` aliases) universally entitlement-benched across every
+        # eligible Codex account before offline allowlist / family-prefix soft-accept fallbacks.
+        lookup_lower = req.lookup.strip().lower()
+        benched_models: frozenset[str] = getattr(catalog, "benched_models", frozenset())
+        if benched_models and (
+            lookup_lower in benched_models
+            or strip_codex_context_variant_suffix(lookup_lower) in benched_models
+        ):
+            return _reject(
+                f"Model `{req.requested}` is not available on `openai-codex` — it is entitlement-benched "
+                "across all eligible Codex accounts for this endpoint."
+            )
 
         # Ineligible ``-900k`` aliases must be rejected BEFORE the hidden-slug soft-accept:
         # the suffix is a Hermes picker convention, so an unknown `*-900k` can never be a real
         # hidden provider slug — soft-accepting one silently runs at 272K on a different model.
-        if req.lookup.strip().lower().endswith(CODEX_CONTEXT_VARIANT_SUFFIX) and req.lookup not in set(catalog):
-            if is_codex_context_variant(req.lookup):
-                # Valid variant a stale catalog hasn't synthesized yet.
-                return _accept()
+        catalog_lower = {m.strip().lower() for m in catalog}
+        if lookup_lower.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) and lookup_lower not in catalog_lower:
             base_guess = req.lookup[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)]
+            base_in_catalog = base_guess.strip().lower() in catalog_lower
+            if is_codex_context_variant(req.lookup) and not is_live_codex:
+                # Valid variant an offline/fallback catalog hasn't synthesized yet.
+                return _accept()
+            if base_in_catalog:
+                verified_272k: frozenset[str] = getattr(catalog, "verified_272k_models", frozenset())
+                base_slug = _bare_codex_slug(base_guess)
+                is_verified_272k = (
+                    base_slug in verified_272k
+                    if is_live_codex
+                    else _CODEX_OAUTH_CONTEXT_FALLBACK.get(base_slug) == 272_000
+                )
+                if is_verified_272k:
+                    return _reject(
+                        f"`{req.requested}` is not a valid large-context variant — `{base_guess}` enforces the "
+                        "standard 272K window on Codex, so no `-900k` option exists for it. Pick the base model, "
+                        "or a verified variant from the `/model` picker (e.g. `gpt-5.6-sol-900k`)."
+                    )
+                return _reject(
+                    f"`{req.requested}` is not a valid large-context variant — eligible Codex account catalogs "
+                    f"do not advertise extended context for `{base_guess}`, so no `-900k` option exists for it. "
+                    "Pick the base model, or a verified variant from the `/model` picker (e.g. `gpt-5.6-sol-900k`)."
+                )
             return _reject(
-                f"`{req.requested}` is not a valid large-context variant — `{base_guess}` enforces the "
-                "standard 272K window on Codex, so no `-900k` option exists for it. Pick the base model, "
-                "or a verified variant from the `/model` picker (e.g. `gpt-5.6-sol-900k`)."
+                f"`{req.requested}` is not available as a large-context variant — `{base_guess}` is not "
+                "listed in any eligible Codex account catalog for this endpoint, so extended context beyond "
+                "the standard 272K window cannot be verified. Pick a verified variant from the `/model` "
+                f"picker (e.g. `gpt-5.6-sol-900k`), or check that an eligible Codex login has access to `{base_guess}`."
             )
     if not catalog:
         return None

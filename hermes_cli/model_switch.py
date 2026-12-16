@@ -452,10 +452,10 @@ class ModelSwitchResult:
     runtime_capabilities: Optional[dict[str, bool]] = None
     model_info: Optional[ModelInfo] = None
     is_global: bool = False
-    # The resolved direct alias's own ``base_url`` (and the credential decided for it) replaced the
-    # provider's route. ``resolved_via_alias`` alone is also set by a built-in shortcut, an endpointless
-    # entry or a process provider's declared id, which name a model like a plain pick.
+    # The resolved direct alias's own ``base_url`` (and credential) replaced the provider's route;
+    # ``resolved_via_alias`` alone also fires for built-in shortcuts and endpointless entries.
     alias_endpoint_applied: bool = False
+    credential_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -1196,12 +1196,9 @@ def _moa_default_preset() -> str:
 
 @dataclass
 class _Switch:
-    """Mutable state threaded through the ``switch_model`` steps.
-
-    The routing steps settle ``target_provider`` / ``new_model`` / ``resolved_alias`` (and may
-    promote a config-routed ``providers.<slug>`` to ``explicit_provider`` so the credential step
-    resolves its block); the credential step fills ``api_key`` / ``base_url`` / ``api_mode`` /
-    ``validation_headers``."""
+    """Mutable state threaded through the ``switch_model`` steps: routing settles
+    ``target_provider`` / ``new_model`` / ``resolved_alias``, and credential resolution fills
+    ``api_key`` / ``base_url`` / ``api_mode`` / ``validation_headers`` / ``credential_id``."""
     raw_input: str
     current_provider: str
     current_model: str
@@ -1219,6 +1216,7 @@ class _Switch:
     api_key: str = ""
     base_url: str = ""
     api_mode: str = ""
+    credential_id: str = ""
     validation_headers: dict = field(default_factory=dict)
     suppress_ollama_headers: bool = False
     validation: dict = field(default_factory=dict)
@@ -1657,11 +1655,8 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     from hermes_cli.chat_catalog import is_known_non_chat_model
     if is_known_non_chat_model(st.new_model):
         return st.fail(
-            f"`{st.new_model}` is a generation model and cannot be used for chat. "
-            "Pick a chat model, or use image generation for image models.",
-            new_model=st.new_model, target_provider=st.target_provider,
-            provider_label=st.provider_label,
-        )
+            f"`{st.new_model}` is a generation model and cannot be used for chat. Pick a chat model, or use image generation for image models.",
+            new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
 
     if st.target_provider.strip().lower() == "ollama":
         headers = {} if st.suppress_ollama_headers else (st.validation_headers or _get_ollama_request_headers())
@@ -1682,20 +1677,22 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         if pdef is not None and pdef.source == "user-config" and (pdef.base_url or ""):
             validate_as = f"custom:{validate_as}"
     try:
-        validation = validate_requested_model(
-            st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url,
-            api_mode=st.api_mode or None, headers=headers)
+        validation = validate_requested_model(st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode or None, headers=headers)
     except Exception as e:
-        validation = {"accepted": False, "persist": False, "recognized": False,
-                      "message": f"Could not validate `{st.new_model}`: {e}"}
+        validation = {"accepted": False, "persist": False, "recognized": False, "message": f"Could not validate `{st.new_model}`: {e}"}
 
     if not validation.get("accepted"):
         if not _config_declares_model(
                 st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers):
-            return st.fail(
-                validation.get("message", "Invalid model"),
-                new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
+            return st.fail(validation.get("message", "Invalid model"), new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
         validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
+    if validate_as.strip().lower() == "openai-codex" and st.api_mode != "codex_app_server":
+        from hermes_cli.codex_models import reconcile_codex_switch_credential
+        st.api_key, st.base_url, st.credential_id, compat_err = reconcile_codex_switch_credential(
+            st.new_model, current_token=st.api_key, current_base_url=st.base_url, recognized=bool(validation.get("recognized")),
+            session_token="" if (st.provider_changed or st.alias_endpoint_applied) else st.current_api_key, session_base_url=st.current_base_url)
+        if compat_err:
+            return st.fail(compat_err, new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
     st.validation = validation
     return None
 
@@ -1786,9 +1783,8 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         provider_changed=st.provider_changed, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode,
         request_overrides=dict(request_overrides or {}), warning_message=" | ".join(warnings) if warnings else "",
         provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
-        runtime_capabilities={
-            k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
-        model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
+        runtime_capabilities={k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
+        model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied, credential_id=st.credential_id)
 
 
 def switch_model(
@@ -1860,6 +1856,10 @@ def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg:
             updates[key] = None
     if alias_credential:  # its key on a named entry's route would lose to that entry's at relaunch
         updates.update(alias_credential, provider=alias_route_provider(alias_target, None))
+    if result.credential_id:
+        updates["credential_id"] = result.credential_id
+    elif "credential_id" in model_cfg:
+        updates["credential_id"] = None
     return updates
 
 
