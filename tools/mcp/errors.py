@@ -117,6 +117,19 @@ def _handshake_answered_with_unsupported_version(exc: BaseException) -> bool:
     return "unsupported protocol version from the server" in str(_unwrap_exception_group(exc)).lower()
 
 
+# The SDK's JSON-RPC code for a transport that ended before the reply: no answer from the server.
+_JSONRPC_CONNECTION_CLOSED = -32000
+
+
+def _initialize_answered(exc: BaseException) -> bool:
+    """True when a failed ``initialize`` was still ANSWERED, so the transport is alive for a
+    ``server/discover`` probe: a JSON-RPC refusal (a 2026-07-28-only server says -32022, -32601 or
+    -32602) or a result naming a version the SDK refuses. A closed connection or local error is not."""
+    root = _unwrap_exception_group(exc)
+    code = getattr(getattr(root, "error", None), "code", None)
+    return (isinstance(code, int) and code != _JSONRPC_CONNECTION_CLOSED) or _handshake_answered_with_unsupported_version(root)
+
+
 def _is_method_not_found_error(exc: BaseException) -> bool:
     """True if *exc* is a JSON-RPC ``method not found`` (-32601; ``ping`` is optional in MCP). The
     substring fallback includes "Unknown method: <name>" — without it the ping→list_tools keepalive

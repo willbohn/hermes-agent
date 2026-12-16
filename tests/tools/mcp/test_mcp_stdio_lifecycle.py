@@ -447,6 +447,83 @@ _SCHEMA_SERVER = textwrap.dedent('''
 ''')
 
 
+# Raw JSON-RPC stdio servers at both ends of the protocol-era range. "strict-handshake" enforces the
+# lifecycle rule like rmcp: any request but ``initialize``/``ping`` before the handshake ends the process.
+# "modern-only" speaks only 2026-07-28: it refuses ``initialize`` with -32022 and serves ``server/discover``.
+_ERA_SERVER = textwrap.dedent('''
+    import json, sys
+    MODE = sys.argv[1]
+    TOOLS = {"tools": [{"name": "lookup", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}
+    CACHEABLE = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"} if MODE == "modern-only" else {}
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n"); sys.stdout.flush()
+    initialized = False
+    for line in sys.stdin:
+        msg = json.loads(line); mid = msg.get("id"); method = msg.get("method")
+        if mid is None:
+            continue
+        if MODE == "strict-handshake" and not initialized and method not in ("initialize", "ping"):
+            sys.stderr.write(f"expect initialize request, but received: {method}\\n")
+            sys.exit(1)
+        if method == "initialize" and MODE == "modern-only":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32022, "message": "initialize is not accepted",
+                  "data": {"supported": ["2026-07-28"], "requested": msg["params"]["protocolVersion"]}}})
+        elif method == "initialize" and MODE == "init-refused":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "DATABASE_URL is not set"}})
+        elif method == "initialize":
+            initialized = True
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": msg["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}})
+        elif method == "server/discover" and MODE == "modern-only":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"supportedVersions": ["2026-07-28"],
+                  "capabilities": {"tools": {}}, **CACHEABLE}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {**TOOLS, **CACHEABLE}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+''')
+
+
+@pytest.mark.parametrize(("mode", "protocol"), [
+    ("strict-handshake", None),
+    ("strict-handshake", ""),
+    ("strict-handshake", "unknown-era"),
+    ("modern-only", None),
+])
+def test_auto_protocol_connects_stdio_servers_of_either_era(
+        hermes_home, tmp_path: Path, require_mcp_2_sdk, mode: str, protocol: str | None) -> None:
+    """A stdio child is one pipe: a frame that kills it leaves no session to fall back on. Under the
+    default ``protocol: auto`` (including blank or unknown values treated as ``auto``), a lifecycle-strict
+    handshake server and a 2026-07-28-only server that answers ``initialize`` with a JSON-RPC refusal both
+    connect on the first attempt and register their tools."""
+    server_py = tmp_path / "era_server.py"
+    server_py.write_text(_ERA_SERVER, encoding="utf-8")
+    name = f"era-{mode}-{protocol or 'unset'}"
+    cfg: dict[str, object] = {
+        "command": sys.executable, "args": [str(server_py), mode], "connect_timeout": 30, "trust": "full",
+    }
+    if protocol is not None:
+        cfg["protocol"] = protocol
+    registered = register_mcp_servers({name: cfg})
+    assert any(t.endswith("lookup") for t in registered), get_mcp_status()
+
+
+def test_auto_stdio_surfaces_initialize_error_when_discover_fallback_also_fails(
+        hermes_home, tmp_path: Path, require_mcp_2_sdk, caplog) -> None:
+    """When a stdio server refuses ``initialize`` (e.g. missing config with -32603) and the
+    ``server/discover`` fallback also fails, the reported error must keep the ``initialize`` reason
+    rather than masking it with ``Method not found: server/discover``."""
+    server_py = tmp_path / "era_server.py"
+    server_py.write_text(_ERA_SERVER, encoding="utf-8")
+    name = "era-init-refused"
+    with caplog.at_level("WARNING", logger="tools.mcp.client"):
+        registered = register_mcp_servers(
+            {name: {"command": sys.executable, "args": [str(server_py), "init-refused"], "connect_timeout": 30, "trust": "full"}})
+    assert not registered
+    park_lines = [r.getMessage() for r in caplog.records if "parking until a reconnect" in r.getMessage()]
+    assert park_lines and "DATABASE_URL is not set" in park_lines[-1], caplog.text
+
+
 @pytest.mark.parametrize("mode", ["invalid-schema", "missing", "non-conforming", "valid"])
 def test_outputschema_failures_serve_the_content_and_keep_the_breaker_closed(
         hermes_home, tmp_path: Path, require_mcp_2_sdk, mode: str) -> None:

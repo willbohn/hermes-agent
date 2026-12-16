@@ -37,6 +37,7 @@ from tools.mcp.errors import (
     _credentials_rejected_error,
     _describe_http_failure,
     _handshake_answered_with_unsupported_version,
+    _initialize_answered,
     _is_method_not_found_error,
     _is_streamable_http_rejection,
     _resolve_client_cert,
@@ -1039,23 +1040,33 @@ class MCPServerTask:
         def call(method: str):
             return asyncio.wait_for(getattr(session, method)(), timeout=connect_timeout)
 
-        mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
+        mode = str((self._config or {}).get("protocol") or "auto").lower().strip() or "auto"
         if mode in ("legacy", "handshake"):
             return await call("initialize")
         if mode not in ("auto", "stateless", "modern", "2026-07-28"):
             logger.warning("MCP server '%s': unknown protocol=%r — treating as 'auto'", self.name, mode)
+            mode = "auto"
         if not hasattr(session, "discover"):
             return await call("initialize")
+        # A stdio child is one pipe the first frame commits: lifecycle-strict servers (rmcp) exit on any
+        # request before ``initialize``, leaving no session to fall back on. So ``auto`` opens stdio with
+        # the handshake and probes ``server/discover`` only once the server has answered it with a refusal.
+        handshake_first = mode == "auto" and not self._is_http()
+        primary, fallback = ("initialize", "discover") if handshake_first else ("discover", "initialize")
         try:
-            return await call("discover")
+            return await call(primary)
         except Exception as exc:
-            if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
+            may_fall_back = _initialize_answered(exc) if handshake_first else not self._credentials_rejection_recorded()
+            if isinstance(exc, asyncio.TimeoutError) or not may_fall_back:
                 raise
-            logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
+            logger.info("MCP server '%s': %s rejected (%s) under protocol=%s — falling back to %s", self.name, primary, exc, mode, fallback)
             try:
-                return await call("initialize")
+                return await call(fallback)
             except Exception as fallback_exc:
-                if isinstance(fallback_exc, asyncio.TimeoutError) or not _handshake_answered_with_unsupported_version(fallback_exc):
+                handshake_exc = exc if handshake_first else fallback_exc
+                if isinstance(fallback_exc, asyncio.TimeoutError) or not _handshake_answered_with_unsupported_version(handshake_exc):
+                    if handshake_first:
+                        raise handshake_exc from fallback_exc
                     raise
                 logger.info("MCP server '%s': completing handshake at %s", self.name, LATEST_HANDSHAKE_VERSION)
                 return await asyncio.wait_for(self._complete_handshake_at_offered_version(session), timeout=connect_timeout)
