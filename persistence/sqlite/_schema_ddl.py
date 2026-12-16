@@ -340,6 +340,12 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+-- Worker adoption can match via lineage, so the target-first index cannot narrow
+-- the probe under the writer mutex. Generation must lead: most rows are terminal
+-- and the store never runs ANALYZE, so a status-first index hijacks seq-ordered
+-- settlement compaction scans. Also indexes lineage rotation updates.
+CREATE INDEX IF NOT EXISTS session_admissions_worker_link
+    ON session_admissions(generation, owner_epoch, status);
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay
