@@ -1180,6 +1180,7 @@ class _TargetDelivery:
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
     shared_routes: bool = False
+    for_failure: bool = False
 
     @property
     def is_relay(self) -> bool:
@@ -1339,6 +1340,7 @@ _LIVE_SEND_CONFIRM_TIMEOUT_SECS = 60
 def _live_send_text(
     t: _TargetDelivery, text_to_send: str, route_thread_id: Optional[str], route_metadata: dict, *,
     target_errors: list, delivery_errors: list, unverified_targets: list,
+    media_metadata: Optional[dict] = None,
 ) -> tuple[bool, bool, Any]:
     """Schedule the text send on the gateway loop; returns ``(adapter_ok, timed_out, message_id)``.
     Re-raises a real send error so the caller falls through to standalone."""
@@ -1435,13 +1437,7 @@ def _live_send_text(
         _warn_live_lane_failure(job, msg, t.is_relay)
         target_errors.append(msg)
         return False, False, None
-    if send_raw_response and t.thread_id and send_raw_response.get("thread_fallback"):
-        requested_thread_id = send_raw_response.get("requested_thread_id") or t.thread_id
-        _note_target_error(
-            job,
-            f"configured thread_id {requested_thread_id} for "
-            f"{t.where} was not found; delivered without thread_id",
-            delivery_errors)
+    _origin.handle_thread_fallback(t, send_raw_response, delivery_errors, media_metadata)
     return True, False, delivered_message_id
 
 
@@ -1573,7 +1569,7 @@ def _deliver_via_live_adapter(
             adapter_ok, timed_out, delivered_message_id = _live_send_text(
                 t, text_to_send, route_thread_id, route_metadata,
                 target_errors=target_errors, delivery_errors=delivery_errors,
-                unverified_targets=unverified_targets,
+                unverified_targets=unverified_targets, media_metadata=media_metadata,
             )
 
         # Match the text send's DM-topic routing (#22773). After a confirmation timeout the
@@ -1968,6 +1964,7 @@ def _deliver_result(
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
+        t.for_failure = for_failure
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, cleaned_delivery_content, media_files, target_errors=target_errors,
