@@ -233,6 +233,33 @@ def test_structured_supported_list_retries_at_the_nearest_listed_level():
     agent.reasoning_config = {"enabled": True, "effort": "medium"}  # a later pick the server lacks
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "low"}
 
+
+def test_vllm_tuple_clamps_enabled_effort_and_maps_off_to_none():
+    from agent.error_classifier import is_reasoning_required_rejection
+    from agent.reasoning_effort import clamp_chat_reasoning
+
+    # Exact wording from Qwen/Qwen4-35B-A3B encoding_qwen4.py on vLLM
+    qwen_msg = "unsupported reasoning_effort value: 'medium', expected one of ('xhigh', 'high', 'low', 'off')"
+    agent = _WireAgent({"enabled": True, "effort": "medium"})
+    assert clamp_chat_reasoning(_wire_reasoning_config(agent), agent.model, agent.base_url) == {"enabled": True, "effort": "medium"}
+    assert not is_reasoning_required_rejection(qwen_msg)
+    assert is_reasoning_required_rejection("unsupported reasoning_effort value: 'off', expected one of ('low', 'high')")
+    _recover(agent, qwen_msg)
+    assert clamp_chat_reasoning(_wire_reasoning_config(agent), agent.model, agent.base_url) == {"enabled": True, "effort": "low"}
+    agent.reasoning_config = {"enabled": True, "effort": "off"}
+    assert clamp_chat_reasoning(_wire_reasoning_config(agent), agent.model, agent.base_url) == {"enabled": True, "effort": "none"}
+
+
+def test_vllm_tuple_retries_rejected_off_as_none():
+    from agent.reasoning_effort import clamp_chat_reasoning
+
+    agent = _WireAgent({"enabled": True, "effort": "off"})
+    # Before the route declares accepted levels, custom "off" passes through the entry clamp verbatim.
+    assert clamp_chat_reasoning(_wire_reasoning_config(agent), agent.model, agent.base_url) == {"enabled": True, "effort": "off"}
+    _recover(agent, "Invalid reasoning_effort 'off', expected one of ['none', 'low', 'high']")
+    assert clamp_chat_reasoning(_wire_reasoning_config(agent), agent.model, agent.base_url) == {"enabled": True, "effort": "none"}
+
+
 def test_refused_listed_level_drops_reasoning_once():
     """A server that lists a level and then refuses it too: the retry at that learned level 400s, so
     the next one omits the reasoning fields (route default) and the turn answers; nothing after."""

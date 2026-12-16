@@ -700,7 +700,7 @@ _REASONING_REQUIRED_MARKERS = (
 # only the disabled level is invalid, so the floor step-up (the weakest accepted level) is the
 # right recovery. Neither the strip rung nor its "unsupported" wording matches this message, so
 # without these markers the title lane fails outright instead of retrying at the floor.
-_REASONING_LEVEL_REJECTION_MARKERS = ("must be one of", "invalid value for")
+_REASONING_LEVEL_REJECTION_MARKERS = ("must be one of", "invalid value for", "expected one of (", "expected one of [")
 _REASONING_CONFLICT_MARKERS = ("conflicting values", "both provided", "mutually exclusive", "cannot be used together")
 
 
@@ -728,19 +728,19 @@ def is_reasoning_level_rejection(error_msg: str) -> bool:
 
 
 def is_reasoning_required_rejection(error_msg: str) -> bool:
-    """Provider 400 saying the model's reasoning cannot be switched OFF ("Reasoning is mandatory for
-    this endpoint and cannot be disabled", the Nous Portal on gpt-6-astra) — or refusing the OFF
-    *level* because the endpoint's closed set starts at ``minimal``
-    (``is_reasoning_level_rejection``). The opposite of ``is_reasoning_field_rejection``: the field is
-    understood, the *disable* is refused, so the right reaction is to step the effort up to the
-    lowest level rather than drop the field (a dropped field also works, but tells the caller nothing
-    about the next call)."""
+    """Provider 400 saying reasoning cannot be switched OFF (cannot be disabled, or closed level
+    set omitting ``none``): step effort up to the lowest accepted level rather than drop the field."""
     msg = (error_msg or "").lower()
     token = _REASONING_FIELD_TOKEN.search(msg)
     if token is None:
         return False
     near = msg[max(0, token.start() - 48):token.end() + 96]
-    return any(m in near for m in _REASONING_REQUIRED_MARKERS) or is_reasoning_level_rejection(msg)
+    if any(m in near for m in _REASONING_REQUIRED_MARKERS):
+        return True
+    if not is_reasoning_level_rejection(msg):
+        return False
+    from agent.reasoning_effort import rejection_listed_efforts
+    return "none" not in rejection_listed_efforts(msg)
 
 
 def is_reasoning_field_rejection(error_msg: str) -> bool:

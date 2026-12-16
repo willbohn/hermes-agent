@@ -380,13 +380,23 @@ _REJECTION_LEVEL_LIST_RE = re.compile(r"\bsupported levels?\s*:\s*([\w ,-]+)")  
 # quoted key (escaped when the body is nested in a message string): prose such as "values not
 # supported: ['max']" names the REFUSED levels.
 _REJECTION_SUPPORTED_FIELD_RE = re.compile(r"""\\?['"]supported\\?['"]\s*:\s*\[([^\]]*)\]""")
+# vLLM reasoning parsers list quoted choices in a Python tuple or list after the rejected value.
+_REJECTION_TUPLE_RE = re.compile(r"""\bexpected one of\s*[\(\[]([^\(\)\[\]]*)[\)\]]""")
 
 
 def rejection_listed_efforts(error_msg: str) -> tuple[str, ...]:
     """Ladder levels a reasoning-level rejection lists as accepted (message order); empty if none."""
     text = (error_msg or "").lower()
     match = _REJECTION_LEVEL_LIST_RE.search(text) or _REJECTION_SUPPORTED_FIELD_RE.search(text)
-    words = re.findall(r"[\w-]+", match.group(1)) if match else ()  # whole tokens: no "low" from "low-latency"
+    if match:
+        words = re.findall(r"[\w-]+", match.group(1))  # whole tokens: no "low" from "low-latency"
+    elif choices := _REJECTION_TUPLE_RE.search(text):
+        words = [
+            "none" if w == "off" else w
+            for w in re.findall(r"""(?:^|,)\s*\\?['"]([\w-]+)\\?['"]\s*(?=,|$)""", choices.group(1))
+        ]
+    else:
+        return ()
     return tuple(dict.fromkeys(w for w in words if w in EFFORT_LADDER))
 
 
@@ -396,6 +406,10 @@ def clamp_config_to_levels(cfg: Optional[dict], levels: Optional[Sequence[str]])
     effort = requested_effort(cfg)
     if cfg is None or not effort or effort == "none":
         return cfg
+    if effort == "off" and levels:
+        lowered = {str(s).strip().lower() for s in levels}
+        if "none" in lowered and "off" not in lowered:
+            return {**cfg, "effort": "none"}
     clamped = clamp_effort(effort, levels)
     return cfg if clamped == effort else {**cfg, "effort": clamped}
 
