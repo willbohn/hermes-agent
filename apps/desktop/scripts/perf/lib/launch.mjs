@@ -141,13 +141,18 @@ function selectLaunchArgs(args, env) {
   if (process.platform !== 'linux') return args
 
   let electronFlags = []
+  let ozonePlatformHint
   try {
-    electronFlags = readDesktopLaunchConfig(readFileSync(join(env.HERMES_HOME, 'config.yaml'), 'utf8')).electronFlags
+    ;({ electronFlags, ozonePlatformHint } = readDesktopLaunchConfig(
+      readFileSync(join(env.HERMES_HOME, 'config.yaml'), 'utf8')
+    ))
   } catch {
     // An unseeded home may not yet have a config.
   }
 
-  return wslgLaunchArgs(args, env, process.platform, electronFlags, hasNvidiaProprietaryDriver()) ?? args
+  return (
+    wslgLaunchArgs(args, env, process.platform, electronFlags, hasNvidiaProprietaryDriver(), ozonePlatformHint) ?? args
+  )
 }
 
 // Retries EBUSY/EPERM while a just-killed process still holds the home's files.

@@ -71,6 +71,15 @@ describe('renderer heap flags', () => {
     // Absent or unreadable: unset, so the app keeps its own default.
     expect(readDesktopLaunchConfig('desktop:\n  font_family: ""\n').rendererAccessibility).toBeUndefined()
     expect(readDesktopLaunchConfig('desktop:\n  renderer_accessibility: maybe\n').rendererAccessibility).toBeUndefined()
+    // desktop.ozone_platform_hint (#170723): only x11/wayland, last value wins, scoped to desktop:.
+    expect(readDesktopLaunchConfig('desktop:\n  ozone_platform_hint: x11\n').ozonePlatformHint).toBe('x11')
+    expect(readDesktopLaunchConfig('desktop:\n  ozone_platform_hint: "Wayland"  # native\n').ozonePlatformHint).toBe(
+      'wayland'
+    )
+    expect(
+      readDesktopLaunchConfig('desktop:\n  ozone_platform_hint: x11\n  ozone_platform_hint: auto\n').ozonePlatformHint
+    ).toBeUndefined()
+    expect(readDesktopLaunchConfig('terminal:\n  ozone_platform_hint: x11\n').ozonePlatformHint).toBeUndefined()
   })
 
   it('warns once when a desktop block names the keys in an indentation it cannot read', () => {
@@ -86,6 +95,61 @@ describe('renderer heap flags', () => {
     // A desktop block that never mentions them is not a misconfiguration.
     readDesktopLaunchConfig('desktop:\n  font_family: ""\n')
     expect(warn).toHaveBeenCalledTimes(1)
+
+    // Four-space ozone_platform_hint warns naming only that key, while valid two-space forms
+    // (including default empty electron_flags and renderer_max_old_space_mb: 0) do not warn.
+    expect(readDesktopLaunchConfig('desktop:\n    ozone_platform_hint: x11\n').ozonePlatformHint).toBeUndefined()
+    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn.mock.calls[1]?.[0]).toContain('desktop.ozone_platform_hint was ignored')
+    expect(warn.mock.calls[1]?.[0]).not.toContain('electron_flags')
+    expect(readDesktopLaunchConfig('desktop:\n  ozone_platform_hint: x11\n').ozonePlatformHint).toBe('x11')
+    expect(readDesktopLaunchConfig('desktop:\n  ozone_platform_hint: auto\n').ozonePlatformHint).toBeUndefined()
+    expect(
+      readDesktopLaunchConfig(
+        'desktop:\n  electron_flags: []\n  renderer_max_old_space_mb: 0\n  ozone_platform_hint: x11\n'
+      )
+    ).toEqual({ electronFlags: [], rendererMaxOldSpaceMb: 0, ozonePlatformHint: 'x11' })
+    expect(warn).toHaveBeenCalledTimes(2)
+
+    // Two-space, repeated-tab, and mixed tab+space indentations all warn about the right key.
+    expect(readDesktopLaunchConfig('desktop:\n  electron_flags:\n  - --disable-gpu\n').electronFlags).toEqual([])
+    expect(warn).toHaveBeenCalledTimes(3)
+    expect(warn.mock.calls[2]?.[0]).toContain('desktop.electron_flags was ignored')
+    expect(readDesktopLaunchConfig('desktop:\n\t\tozone_platform_hint: x11\n').ozonePlatformHint).toBeUndefined()
+    expect(warn).toHaveBeenCalledTimes(4)
+    expect(warn.mock.calls[3]?.[0]).toContain('desktop.ozone_platform_hint was ignored')
+    expect(readDesktopLaunchConfig('desktop:\n  electron_flags:\n\t  - --foo\n').electronFlags).toEqual([])
+    expect(warn).toHaveBeenCalledTimes(5)
+    expect(warn.mock.calls[4]?.[0]).toContain('desktop.electron_flags was ignored')
+
+    // Nested block scalars or nested mappings (with or without comments) do not trigger a false warning,
+    // and comments inside desktop: or before electron_flags list items do not break parsing.
+    expect(
+      readDesktopLaunchConfig(
+        [
+          'desktop:',
+          '# column-zero comment inside desktop block',
+          '  electron_flags: # platform',
+          '    # standalone comment before list item',
+          '    - --ozone-platform=wayland # trailing comment',
+          '    - "--user-agent=Hermes #1" # double-quoted hash',
+          "    - '--user-agent=Hermes #2' # single-quoted hash",
+          '    - --foo=bar#baz # unspaced hash',
+          '  ozone_platform_hint: x11',
+          '  note: |',
+          '    ozone_platform_hint: wayland',
+          '  extra: # metadata',
+          '  # comment before nested key',
+          '    ozone_platform_hint: wayland',
+          '    renderer_max_old_space_mb: 2048'
+        ].join('\n')
+      )
+    ).toEqual({
+      electronFlags: ['--ozone-platform=wayland', '--user-agent=Hermes #1', '--user-agent=Hermes #2', '--foo=bar#baz'],
+      rendererMaxOldSpaceMb: 0,
+      ozonePlatformHint: 'x11'
+    })
+    expect(warn).toHaveBeenCalledTimes(5)
 
     warn.mockRestore()
   })

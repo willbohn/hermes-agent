@@ -474,7 +474,7 @@ desktop:
   ozone_platform_hint: x11
 ```
 
-That bridges to `ELECTRON_OZONE_PLATFORM_HINT` at launch (an explicit env var still wins). The trade: X11 cannot restore a window that has ignored the mouse, so the HUD stays a solid window instead of click-through. Some KDE setups also report keyboard breakage with the X11 ozone backend — leave the hint on `auto` unless you need always-on-top.
+That bridges to `ELECTRON_OZONE_PLATFORM_HINT` when launched via `hermes desktop`, and packaged/bundled Linux launches read the same key directly from `config.yaml` before the first window opens (an explicit `ELECTRON_OZONE_PLATFORM_HINT`, `--ozone-platform`, or `desktop.electron_flags` platform flag still wins; packaged launches use the two-space block subset described below). The trade: X11 cannot restore a window that has ignored the mouse, so the HUD stays a solid window instead of click-through. Some KDE setups also report keyboard breakage with the X11 ozone backend — leave the hint on `auto` unless you need always-on-top.
 
 #### WSLg (Windows GPU from WSL2)
 
@@ -484,17 +484,18 @@ When `hermes gui` runs inside WSL2 with `/dev/dxg` present and Mesa's `d3d12_dri
 
 #### Launch flags and the renderer heap ceiling
 
-Two `desktop.*` keys reach Chromium at launch on every path — `hermes desktop`, the Start-menu shortcut and the Linux `.desktop` entry alike (the app reads them from `config.yaml` before its first window opens):
+Two `desktop.*` keys reach Chromium at launch on every path — `hermes desktop`, the Start-menu shortcut and the Linux `.desktop` entry alike (the app reads them from `config.yaml` before its first window opens), and on Linux `desktop.ozone_platform_hint` uses the same pre-window reader:
 
 ```yaml
 desktop:
   electron_flags: ["--ozone-platform=x11"]   # extra Chromium switches; a single string is split on spaces
   renderer_max_old_space_mb: 2048            # V8 heap ceiling for the chat renderer; 0 = Chromium default
+  ozone_platform_hint: x11                   # Linux Wayland sessions: x11, wayland, or auto
 ```
 
 `renderer_max_old_space_mb` is applied as `--js-flags=--max-old-space-size=N` and merged with any `--js-flags` you already pass, so neither overwrites the other. Set it when a very long, tool-heavy session drives the renderer past what the machine can spare: the renderer then hits its own limit and reloads (bounded to three reloads per minute) instead of freezing the whole machine.
 
-Both keys must be written exactly as shown — two spaces of indentation under a top-level `desktop:` key, and four spaces before the `-` of a block list:
+These keys must be written in block form — two spaces of indentation under a top-level `desktop:` key, and four spaces before the `-` of a block list:
 
 ```yaml
 desktop:
@@ -503,7 +504,7 @@ desktop:
     - "--js-flags=--expose-gc"
 ```
 
-The pre-window reader is a small YAML subset, not the full parser the rest of Hermes uses, because it has to run before the app loads anything. Other indentations are valid YAML but are ignored here; when that happens the app logs `desktop.electron_flags / desktop.renderer_max_old_space_mb were ignored` at startup and launches with Chromium's defaults.
+The pre-window reader is a small YAML subset, not the full parser the rest of Hermes uses, because it has to run before the app loads anything. Other indentations are valid YAML but are ignored here; when that happens the app logs which key(s) were ignored at startup and falls back to defaults for those keys.
 
 ### Settings & onboarding
 

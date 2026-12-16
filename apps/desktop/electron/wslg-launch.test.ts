@@ -106,4 +106,19 @@ describe('native Wayland launch arguments', () => {
     expect(wslgLaunchArgs(['--ozone-platform=wayland'], nativeWayland, 'linux', [], true)).toBeNull()
     expect(wslgLaunchArgs([], { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' }, 'linux', [], true)).toBeNull()
   })
+
+  // #170723: the bundled relaunch must honour the documented desktop.ozone_platform_hint.
+  it('applies desktop.ozone_platform_hint with the same precedence as the CLI bridge', () => {
+    expect(wslgLaunchArgs(['.'], nativeWayland, 'linux', [], false, 'x11')).toEqual(['.', '--ozone-platform=x11'])
+    expect(wslgLaunchArgs([], nativeWayland, 'linux', [], true, 'wayland')).toEqual(['--ozone-platform=wayland'])
+    // Explicit env var, argv and electron_flags all still win over the config key.
+    expect(
+      wslgLaunchArgs([], { ...nativeWayland, ELECTRON_OZONE_PLATFORM_HINT: 'wayland' }, 'linux', [], false, 'x11')
+    ).toEqual(['--ozone-platform=wayland'])
+    expect(wslgLaunchArgs(['--ozone-platform=wayland'], nativeWayland, 'linux', [], false, 'x11')).toBeNull()
+    expect(wslgLaunchArgs([], nativeWayland, 'linux', ['--ozone-platform=wayland'], false, 'x11')).toEqual([
+      '--ozone-platform=wayland'
+    ])
+    expect(wslgLaunchArgs([], nativeWayland, 'linux', [], false, undefined)).toEqual(['--ozone-platform=wayland'])
+  })
 })

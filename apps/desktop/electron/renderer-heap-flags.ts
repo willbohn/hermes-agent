@@ -15,6 +15,8 @@ export interface DesktopLaunchConfig {
   rendererAccessibility?: boolean
   /** `desktop.ssh_path`: explicit Windows ssh client (#103288); unset when absent. */
   sshPath?: string
+  /** `desktop.ozone_platform_hint` when it is `x11` or `wayland`; unset for `auto`/absent/invalid. */
+  ozonePlatformHint?: 'wayland' | 'x11'
 }
 
 export interface PlannedSwitch {
@@ -22,14 +24,102 @@ export interface PlannedSwitch {
   value?: string
 }
 
+/** Apply the keyword-valued launch keys; unrecognised words leave the field unset. */
+function applyWordKey(
+  out: DesktopLaunchConfig,
+  key: 'ozone_platform_hint' | 'renderer_accessibility',
+  word: string
+): void {
+  if (key === 'ozone_platform_hint') {
+    out.ozonePlatformHint = word === 'x11' || word === 'wayland' ? word : undefined
+  } else if (['0', 'false', 'no', 'off', 'disabled'].includes(word)) {
+    out.rendererAccessibility = false
+  } else if (['1', 'true', 'yes', 'on', 'enabled'].includes(word)) {
+    out.rendererAccessibility = true
+  }
+}
+
+const unquoteYamlScalar = (raw: string) => raw.trim().replace(/^(['"])(.*)\1$/, '$2')
+
+function stripYamlInlineComment(raw: string): string {
+  let quote = ''
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1
+      } else if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+        i += 1
+      } else if (ch === quote) {
+        quote = ''
+      }
+    } else if ((ch === '"' || ch === "'") && (i === 0 || /[\s,[]/.test(raw[i - 1]))) {
+      quote = ch
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd()
+    }
+  }
+
+  return raw.trimEnd()
+}
+
+function readElectronFlagsValue(
+  value: string,
+  lines: readonly string[],
+  keyIndex: number,
+  ignoredKeys: Set<string>
+): string[] {
+  if (value.startsWith('[') && value.endsWith(']')) {
+    return value.slice(1, -1).split(',').map(unquoteYamlScalar).filter(Boolean)
+  }
+
+  if (value) {
+    return unquoteYamlScalar(value).split(/\s+/).filter(Boolean)
+  }
+
+  const items: string[] = []
+
+  for (let j = keyIndex + 1; j < lines.length; j += 1) {
+    if (/^\s*(#.*)?$/.test(lines[j])) {
+      continue
+    }
+
+    const item = /^ {4}- (.*)$/.exec(lines[j])
+
+    if (item) {
+      items.push(unquoteYamlScalar(stripYamlInlineComment(item[1])))
+      continue
+    }
+
+    if (/^[ \t]+-\s/.test(lines[j])) {
+      ignoredKeys.add('desktop.electron_flags')
+    }
+
+    break
+  }
+
+  return items.filter(Boolean)
+}
+
+function recordMisindentedKey(line: string, ignoredKeys: Set<string>): void {
+  const badIndent = /^([ \t]+)(electron_flags|renderer_max_old_space_mb|ozone_platform_hint)\s*:/.exec(line)
+
+  if (badIndent && badIndent[1] !== '  ') {
+    ignoredKeys.add(`desktop.${badIndent[2]}`)
+  }
+}
+
 /**
- * Read the two launch keys out of `config.yaml` text without a YAML parser
- * (the main bundle ships none). Deliberately narrow: a top-level `desktop:`
- * mapping with two-space-indented `electron_flags` (flow list, block list with
- * four-space `- ` items, or one string) and `renderer_max_old_space_mb`
- * (integer). Anything else keeps the defaults — a malformed config must never
- * block the launch — but a `desktop:` block that clearly MEANT to set one of
- * them and produced nothing warns once, because the failure is otherwise
+ * Read the pre-window launch keys out of `config.yaml` text without a YAML
+ * parser (the main bundle ships none). Deliberately narrow: a top-level
+ * `desktop:` mapping with two-space-indented `electron_flags` (flow list,
+ * block list with four-space `- ` items, or one string),
+ * `renderer_max_old_space_mb` (integer), `renderer_accessibility`, `ssh_path`,
+ * and `ozone_platform_hint` (`x11` / `wayland`). Anything else keeps the
+ * defaults — a malformed config must never block the launch — but a `desktop:`
+ * block that clearly MEANT to set one of them and produced nothing warns once, because the failure is otherwise
  * invisible (the app just launches with no heap ceiling). The supported shape
  * is documented in `apps/docs/content/en/user-guide/desktop.md`.
  */
@@ -42,88 +132,70 @@ export function readDesktopLaunchConfig(yamlText: string): DesktopLaunchConfig {
     return out
   }
 
-  const unquote = (raw: string) => raw.trim().replace(/^(['"])(.*)\1$/, '$2')
-
-  const blockLines: string[] = []
-
-  const splitFlow = (raw: string) => raw.slice(1, -1).split(',').map(unquote).filter(Boolean)
+  const ignoredKeys = new Set<string>()
+  let inNestedBlock = false
 
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i]
+
+    if (/^\s*(#.*)?$/.test(line)) {
+      continue
+    }
 
     if (/^\S/.test(line)) {
       break // next top-level key
     }
 
-    blockLines.push(line)
-
     const keyed = /^ {2}([a-z_]+):\s*(.*?)\s*$/.exec(line)
 
     if (!keyed) {
+      if (!/^(?: {3,}|[ \t]*\t)/.test(line)) {
+        inNestedBlock = false
+      }
+
+      if (!inNestedBlock) {
+        recordMisindentedKey(line, ignoredKeys)
+      }
+
       continue
     }
 
     const [, key, rawValue] = keyed
-    const value = rawValue.replace(/\s+#.*$/, '')
+    const value = stripYamlInlineComment(rawValue)
+    inNestedBlock = key !== 'electron_flags' && (value === '' || /^[|>](?:[+-]?\d*|\d*[+-]?)$/.test(value))
 
     if (key === 'ssh_path') {
       // YAML double quotes escape backslashes ("C:\\Git\\usr\\bin\\ssh.exe");
       // plain and single-quoted scalars keep them literally.
       const doubleQuoted = /^"(.*)"$/.exec(value)
-      const sshPath = doubleQuoted ? doubleQuoted[1].replace(/\\\\/g, '\\') : unquote(value)
+      const sshPath = doubleQuoted ? doubleQuoted[1].replace(/\\\\/g, '\\') : unquoteYamlScalar(value)
 
       if (sshPath) {
         out.sshPath = sshPath
       }
-    } else if (key === 'renderer_accessibility') {
-      const word = unquote(value).toLowerCase()
-
-      if (['0', 'false', 'no', 'off', 'disabled'].includes(word)) {
-        out.rendererAccessibility = false
-      } else if (['1', 'true', 'yes', 'on', 'enabled'].includes(word)) {
-        out.rendererAccessibility = true
-      }
+    } else if (key === 'renderer_accessibility' || key === 'ozone_platform_hint') {
+      applyWordKey(out, key, unquoteYamlScalar(value).toLowerCase())
     } else if (key === 'renderer_max_old_space_mb') {
-      const mb = Number.parseInt(unquote(value), 10)
+      const mb = Number.parseInt(unquoteYamlScalar(value), 10)
       out.rendererMaxOldSpaceMb = Number.isFinite(mb) && mb > 0 ? mb : 0
     } else if (key === 'electron_flags') {
-      if (value.startsWith('[') && value.endsWith(']')) {
-        out.electronFlags = splitFlow(value)
-      } else if (value) {
-        out.electronFlags = unquote(value).split(/\s+/).filter(Boolean)
-      } else {
-        const items: string[] = []
-
-        for (let j = i + 1; j < lines.length; j += 1) {
-          const item = /^ {4}- (.*)$/.exec(lines[j])
-
-          if (!item) {
-            break
-          }
-
-          items.push(unquote(item[1]))
-        }
-
-        out.electronFlags = items.filter(Boolean)
-      }
+      out.electronFlags = readElectronFlagsValue(value, lines, i, ignoredKeys)
     }
   }
 
-  if (out.electronFlags.length === 0 && out.rendererMaxOldSpaceMb === 0) {
+  if (ignoredKeys.size > 0) {
     // The parser is a deliberate subset, so a valid-YAML-but-unsupported shape
     // (any indentation other than two-space keys / four-space `- ` items)
     // yields nothing at all. Silence there reads as "the knob does not work";
     // one line naming the supported shape is the difference between a five
     // minute fix and a bug report.
-    const meantToSet = blockLines.some(line => /(electron_flags|renderer_max_old_space_mb)\s*:/.test(line))
-
-    if (meantToSet) {
-      console.warn(
-        '[hermes] config.yaml: desktop.electron_flags / desktop.renderer_max_old_space_mb were ignored — ' +
-          'the launch reader supports only two-space-indented keys under a top-level `desktop:` with ' +
-          'four-space `- ` list items (see the Desktop docs). Launching with Chromium defaults.'
-      )
-    }
+    const names = [...ignoredKeys].join(', ')
+    const verb = ignoredKeys.size === 1 ? 'was' : 'were'
+    console.warn(
+      `[hermes] config.yaml: ${names} ${verb} ignored — ` +
+        'the launch reader supports only two-space-indented keys under a top-level `desktop:` with ' +
+        'four-space `- ` list items (see the Desktop docs). Falling back to defaults for ignored keys.'
+    )
   }
 
   return out

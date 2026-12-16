@@ -106,11 +106,20 @@ test('the bundled entry lets desktop.electron_flags choose the ozone platform', 
   })
 })
 
+test('the bundled entry lets desktop.ozone_platform_hint choose the ozone platform', () => {
+  const config = 'desktop:\n  ozone_platform_hint: x11\n'
+
+  expect(launch({ XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' }, config)).toEqual({
+    relaunched: ['.', '--ozone-platform=x11']
+  })
+})
+
 // The bundled entry must read config.yaml from the same home main.ts does
-// (resolveDesktopHermesHome), or desktop.electron_flags set for the real
-// profile silently never reaches the relaunch. The two cases below are the
-// ones the inline resolution in configuredElectronFlags() got wrong: the
-// data-dir suffix channel installs rely on, and multiplexed profiles/ homes.
+// (resolveDesktopHermesHome), or desktop.electron_flags /
+// desktop.ozone_platform_hint set for the real profile silently never reach
+// the relaunch. The two cases below are the ones the inline resolution in
+// configuredLaunchConfig() previously got wrong: the data-dir suffix channel
+// installs rely on, and multiplexed profiles/ homes.
 test('the bundled entry reads desktop.electron_flags through a suffixed home', () => {
   const config = 'desktop:\n  electron_flags:\n    - --ozone-platform=x11\n'
   const home = mkdtempSync(join(root, 'suffixed-home-'))

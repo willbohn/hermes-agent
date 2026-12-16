@@ -9,7 +9,8 @@ export function wslgLaunchArgs(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   electronFlags: readonly string[] = [],
-  nvidiaProprietaryDriver = false
+  nvidiaProprietaryDriver = false,
+  configOzoneHint?: 'wayland' | 'x11'
 ): string[] | null {
   const displayEnv = { ...env, HERMES_DESKTOP_DISABLE_GPU: undefined }
 
@@ -37,7 +38,10 @@ export function wslgLaunchArgs(
   }
 
   const hintArg = findOzoneHint(argv) ?? findOzoneHint(electronFlags)
-  const hint = hintArg ?? env.ELECTRON_OZONE_PLATFORM_HINT
+  // `hermes desktop` bridges desktop.ozone_platform_hint into the environment
+  // (an explicit env var wins there); a bundled launch never runs that bridge,
+  // so the config value is the last-resort source here with the same precedence.
+  const hint = hintArg ?? env.ELECTRON_OZONE_PLATFORM_HINT ?? configOzoneHint
 
   return [...argv, `--ozone-platform=${defaultBackend(hint, nvidiaProprietaryDriver)}`]
 }

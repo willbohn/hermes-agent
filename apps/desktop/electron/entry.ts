@@ -6,7 +6,7 @@ import { app } from 'electron'
 
 import { resolveDesktopHermesHome } from './data-paths'
 import { releasePackagedWorkingDirectory } from './packaged-working-directory'
-import { readDesktopLaunchConfig } from './renderer-heap-flags'
+import { type DesktopLaunchConfig, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { restoreUserProxyEnv } from './updater/system-proxy-env'
 import { hasNvidiaProprietaryDriver, wslgLaunchArgs } from './wslg-launch'
 import { spawnWslgLaunch } from './wslg-launch-process'
@@ -32,11 +32,14 @@ if (process.argv.includes('--hermes-sandbox-probe')) {
 // Closing Hermes cannot release a CWD inherited by an out-of-tree process.
 releasePackagedWorkingDirectory(app.isPackaged || Boolean(process.env.HERMES_DESKTOP_IS_PACKAGED))
 
-function configuredElectronFlags(env: NodeJS.ProcessEnv): string[] {
+type PreLaunchConfig = Pick<DesktopLaunchConfig, 'electronFlags' | 'ozonePlatformHint'>
+
+function configuredLaunchConfig(env: NodeJS.ProcessEnv): PreLaunchConfig {
   // Resolve the home exactly like main.ts does, through the shared resolver:
   // HERMES_DATA_DIR_SUFFIX channel installs and profiles/-rooted HERMES_HOME
   // values must pick the same config.yaml before the relaunch and inside the
-  // app, or desktop.electron_flags silently never reaches the relaunch.
+  // app, or desktop.electron_flags / desktop.ozone_platform_hint silently never
+  // reach the relaunch.
   const home = resolveDesktopHermesHome({
     home: os.homedir(),
     env,
@@ -47,21 +50,23 @@ function configuredElectronFlags(env: NodeJS.ProcessEnv): string[] {
   })
 
   try {
-    return readDesktopLaunchConfig(readFileSync(path.join(home, 'config.yaml'), 'utf8')).electronFlags
+    return readDesktopLaunchConfig(readFileSync(path.join(home, 'config.yaml'), 'utf8'))
   } catch {
-    return []
+    return { electronFlags: [] }
   }
 }
 
 const linux = process.platform === 'linux'
-const electronFlags = linux ? configuredElectronFlags(process.env) : []
+const noConfig: PreLaunchConfig = { electronFlags: [] }
+const { electronFlags, ozonePlatformHint } = linux ? configuredLaunchConfig(process.env) : noConfig
 
 const args = wslgLaunchArgs(
   process.argv.slice(1),
   process.env,
   process.platform,
   electronFlags,
-  hasNvidiaProprietaryDriver()
+  hasNvidiaProprietaryDriver(),
+  ozonePlatformHint
 )
 
 if (args) {
