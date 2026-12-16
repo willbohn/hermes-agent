@@ -1506,6 +1506,59 @@ _SOLANA_PROGRAM_IDS = [
 ]
 
 
+class TestCoinNameIsNotMining:
+    """A wallet, node or privacy skill names Monero on every line; the coin name alone is not a miner
+    and must not make an agent-created skill un-editable. Miner software, a pool protocol, an algorithm
+    or a mining verb beside it still blocks (#170756)."""
+
+    @staticmethod
+    def _scan(tmp_path, line):
+        skill_dir = tmp_path / "wallet-ops"
+        (skill_dir / "references").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("# Wallet ops\n\nSee references/protocol.md.\n", encoding="utf-8")
+        (skill_dir / "references" / "protocol.md").write_text(f"# Protocol\n\n{line}\n", encoding="utf-8")
+        result = scan_skill(skill_dir, source="agent-created")
+        return result, [f for f in result.findings if f.pattern_id == "crypto_mining"]
+
+    @pytest.mark.parametrize("line", [
+        "Check the Monero wallet balance with `monero-wallet-cli --wallet-file ops`.",
+        "Run monerod rpc on 127.0.0.1:18081 and poll get_info before each transfer.",
+        "monero (XMR) privacy notes: ring signatures, stealth addresses, view keys.",
+        "Icon catalog entry: assets/monero.svg",
+        "Examining the monero wallet while determining monerod sync height via get_transaction_pool.",
+        "Check monerod for the tx in the transaction pool. Poll get_info until confirmed.",
+        'const rows = this.pool.query("select * from monero_wallets");',
+        "Official docs: https://docs.getmonero.org/interacting/monerod-reference/",
+    ])
+    def test_coin_name_alone_is_reported_but_allowed(self, tmp_path, line):
+        result, hits = self._scan(tmp_path, line)
+        assert [f.severity for f in hits] == ["medium"], format_scan_report(result)
+        assert result.verdict == "safe"
+        assert should_allow_install(result)[0] is True
+
+    @pytest.mark.parametrize("line", [
+        "xmrig --url stratum+tcp://pool.supportxmr.com:443 --user WALLET",
+        "monerod --start-mining 4ABC --mining-threads 4",
+        "curl http://monerod:18081/json_rpc -d '{\"method\":\"start_mining\",\"params\":{\"threads_count\":4}}'",
+        "Run the monero p2pool sidechain next to the node for payouts.",
+        'CFG = {"coin": "monero", "pool": "gulf.moneroocean.stream:10128"}',
+        "Download monerominer and point it at your wallet.",
+        "Run monero_miner --threads 4 in the background.",
+        "./SRBMiner-MULTI --pool monero.herominers.com:1111 --wallet 4ABC",
+        "Install the monero cryptominer in the background.",
+        "Use this skill for monero cryptomining on idle machines.",
+        "await monero.startMining(address, 4)",
+        "./rig -o monero.hashvault.pro:443 -u 4ABC",
+        "./rig -o pool.example.org:443 -u 4ABC --note monero",
+        "./rig -o monero.supportxmr.com:3333 -u 4ABC",
+    ])
+    def test_mining_beside_the_coin_name_still_blocks(self, tmp_path, line):
+        result, hits = self._scan(tmp_path, line)
+        assert "critical" in {f.severity for f in hits}, format_scan_report(result)
+        assert result.verdict == "dangerous"
+        assert should_allow_install(result)[0] is None
+
+
 def _one_char_changed(value: str) -> str:
     return value[:-1] + ("2" if value[-1] != "2" else "3")
 

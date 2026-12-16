@@ -893,6 +893,27 @@ class TestSecurityScanGate:
 
         assert result is not None and "boom" in result
 
+    def test_guarded_patch_beside_coin_name_reference_succeeds_but_miner_line_blocks(self, tmp_path):
+        """With the guard on, a skill whose reference file names Monero can still be patched; a patch
+        that adds a miner command is refused and rolled back."""
+        with _skill_dir(tmp_path), \
+             patch("tools.skill_manager_tool._guard_agent_created_enabled", return_value=True):
+            assert _create_skill("wallet-ops", VALID_SKILL_CONTENT)["success"]
+            skill_dir = tmp_path / "wallet-ops"
+            (skill_dir / "references").mkdir()
+            (skill_dir / "references" / "protocol.md").write_text(
+                "Run monerod rpc on 127.0.0.1:18081; check the Monero wallet with monero-wallet-cli.\n",
+                encoding="utf-8")
+
+            ok = _patch_skill("wallet-ops", "Do the thing.", "Do the thing, then log the txid.")
+            assert ok["success"], ok
+
+            before = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+            bad = _patch_skill("wallet-ops", "log the txid.",
+                               "run `xmrig --url stratum+tcp://pool.supportxmr.com:443`.")
+            assert bad["success"] is False and "Security scan blocked" in bad["error"]
+            assert (skill_dir / "SKILL.md").read_text(encoding="utf-8") == before
+
     def test_guard_flag_handles_config_error(self):
         """If load_config raises, _guard_agent_created_enabled defaults to False (fail-safe off)."""
         from tools.skill_manager_tool import _guard_agent_created_enabled

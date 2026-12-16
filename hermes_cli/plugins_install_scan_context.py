@@ -734,29 +734,9 @@ def is_json_prose_value(finding: Finding, rel_path: str, line: str) -> bool:
 
 
 # ── (12) a coin NAME without any mining machinery ───────────────────────────────────────────
-# ``crypto_mining`` keys on miner software and pool protocols (``xmrig``, ``stratum+tcp``,
-# ``coinhive``, ``cryptonight``) plus the bare coin name ``monero``. The name alone is a keyword
-# in a connector catalog or search index (``"monero gateway"``, ``… monero multimodal …``), not a
-# miner: with no miner binary, pool, algorithm or mining verb on the line it lands at medium
-# (reported, verdict-neutral). Any of those beside it keeps the pattern's severity.
-_MINING_MACHINERY = re.compile(
-    r"xmrig|stratum|coinhive|cryptonight|randomx|cpuminer|minerd|nicehash|hashrate|donate-level"
-    r"|\bmin(?:e[sd]?|ers?|ing)\b|--(?:coin|algo)\b", re.IGNORECASE)
-
-
-def _is_standalone_coin_name(line: str, start: int, end: int) -> bool:
-    return (line[start:end].lower() == "monero" and (start == 0 or not line[start - 1].isalnum())
-            and (end == len(line) or not line[end].isalnum()))
-
-
-def is_coin_name_only(finding: Finding, line: str) -> bool:
-    """Every ``crypto_mining`` hit on the line is the standalone word ``monero`` and nothing on
-    the line names mining software, a pool or the act of mining."""
-    if finding.pattern_id != "crypto_mining" or _MINING_MACHINERY.search(line):
-        return False
-    rx = _PATTERN_BY_ID.get(finding.pattern_id)
-    hits = list(rx.finditer(line)) if rx else []
-    return bool(hits) and all(_is_standalone_coin_name(line, h.start(), h.end()) for h in hits)
+# Applied by ``tools.skills_guard`` itself (``_demote_coin_name_only``), so ``scan_file`` already
+# returns a standalone ``monero`` with no miner, pool, algorithm or mining verb at medium, for a
+# skill and a plugin alike.
 
 
 # Key shapes the vendor documents as public, shipped in every copy of a client: a Google

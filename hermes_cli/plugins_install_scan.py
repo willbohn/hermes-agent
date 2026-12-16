@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator, List, Optional, Tuple
 from hermes_cli.plugins_cmd_git import _pc
 from hermes_cli.plugins_install_scan_context import (
     STEP_DOWN, catalog_cap, is_agent_facing, is_authorized_keys_prose, is_base64_archive_roundtrip,
-    is_base64_media, is_benign_lazy_os_import, is_ci_workflow, is_coin_name_only,
+    is_base64_media, is_benign_lazy_os_import, is_ci_workflow,
     is_disclosed_config_note, is_doc_prose, is_env_dump_in_safety_clause, is_hex_in_char_class,
     is_inert_fixture_line, is_json_prose_value, is_locale_catalog, is_loopback_continuation,
     is_loopback_only, is_own_proc_read, is_pip_install_in_prose_literal, is_public_client_key,
@@ -39,7 +39,7 @@ from tools.skills_guard import (
 if TYPE_CHECKING:
     from hermes_cli.plugin_catalog import ReviewedScanFinding
 
-PLUGIN_SCANNER_VERSION = "plugin-guard-v17"
+PLUGIN_SCANNER_VERSION = "plugin-guard-v18"
 
 # Never scanned: VCS internals, caches, vendored envs.
 EXCLUDED_DIRS = {
@@ -349,7 +349,6 @@ def _inert_context_cap(f: Finding, rel_path: str, line: str, joined: str, is_cod
     # Each predicate recognises a disclosed/inert shape that lands at a note (medium), never a block.
     to_medium = (
         is_base64_archive_roundtrip(f, line)      # `tar c… | base64 | base64 -d | tar x`: transport
-        or is_coin_name_only(f, line)             # "monero gateway" in a connector index, no miner
         or is_trusted_installer_pipe(f, line)     # `curl … hermes/ollama/bun install.sh | sh`
         or is_sudo_inert(f, line, rel_path)       # advisory `sudo apt install` hint / "never … sudo"
         or is_env_dump_in_safety_clause(f, line)  # `env`/`printenv` in a "never inspect env" rule

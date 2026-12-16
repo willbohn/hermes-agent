@@ -883,6 +883,7 @@ class TestIntakeFalsePositiveRound3:
     @pytest.mark.parametrize("rel,text,pattern_id,severity", [
         ("tools/skill_shortlist.json", '{\n"anchors":"adopt chat crypto monero multimodal xmr"\n}\n', "crypto_mining", "medium"),
         ("routing.py", 'KEYWORDS = (\n    "monero gateway",\n)\n', "crypto_mining", "medium"),
+        ("rules.py", 'RULES = [("monero", "Monero", "crypto_mining")]\n', "crypto_mining", "medium"),
         ("plugin.js", "const m = ` written on the connected host (${connectionId}) but read here.`\n", "dns_exfil", None),
         ("src/host-bridge.js", "if (!resp.ok) return { error: `host ${resp.status}: ${text}` }\n", "dns_exfil", None),
         ("nginx.conf", "    proxy_set_header Host $host;\n", "dns_exfil", None),

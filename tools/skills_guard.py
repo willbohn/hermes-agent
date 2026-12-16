@@ -23,7 +23,7 @@ from tools.skills_guard_credentials import SKILL_ONLY_PATTERNS, code_views, rais
 from approval.threat_patterns import FORGET_RULES_RAW_RE, mask_negated_forget
 
 
-SCANNER_VERSION = "skills-guard-v18"
+SCANNER_VERSION = "skills-guard-v19"
 
 # NVIDIA-verified skills each ship a signed `skill.oms.sig` + governance `skill-card.md`.
 TRUSTED_REPOS = {
@@ -747,6 +747,41 @@ def _demote_inert_path_reference(pid: str, severity: str, description: str, line
     return severity, description
 
 
+# A coin NAME is not a miner. ``crypto_mining`` keys on miner software and pool protocols (``xmrig``,
+# ``stratum+tcp``, ``coinhive``, ``cryptonight``) plus the coin name ``monero``, which a wallet, node or privacy
+# skill (and a plugin's connector index) names on every line. When every hit on the line is a standalone allowlisted
+# coin/node/site word (``monero``, ``monerod``, ``getmonero``) and nothing on the line names mining software, a pool,
+# an algorithm or the act of mining, the finding drops to medium: reported, verdict-neutral. Anything below beside it
+# keeps critical, and so does any other word the rule matches inside (``moneroocean``, ``monerominer``).
+_MINING_MACHINERY = re.compile(
+    r"xmrig|xmr-?stak|stratum|coinhive|cryptonight|randomx|\brx/\d|cpuminer|minerd|nicehash|hashrate|donate-level|p2pool"
+    r"|(?<!deter)(?<!exa)miners?(?![a-z])|(?:crypto|coin|solo|pool|web|auto)-?mining"
+    r"|(?<![A-Za-z])(?<!crypto_)min(?:e[sd]?|ing)(?![A-Za-z])|(?-i:[a-z]Mining)"
+    r"|--(?:coin|algo(?:rithm)?|pool)\b|\bpool\.[\w-]+\.|nanopool|minexmr|hashvault|supportxmr|minergate",
+    re.IGNORECASE)
+_COIN_NAMES = frozenset({"monero", "monerod", "getmonero"})
+_CRYPTO_MINING_RE = next(rx for rx, pid, *_ in _COMPILED_THREAT_PATTERNS if pid == "crypto_mining")
+
+
+def _is_coin_name(line: str, hit: re.Match[str]) -> bool:
+    start, end = hit.start(), hit.end()
+    while start > 0 and line[start - 1].isalnum():
+        start -= 1
+    while end < len(line) and line[end].isalnum():
+        end += 1
+    return line[start:end].lower() in _COIN_NAMES
+
+
+def _demote_coin_name_only(pid: str, severity: str, description: str, line: str) -> tuple[str, str]:
+    """``(severity, description)`` for a ``crypto_mining`` match, lowered when the line only names the coin."""
+    if pid != "crypto_mining" or _MINING_MACHINERY.search(line):
+        return severity, description
+    hits = list(_CRYPTO_MINING_RE.finditer(line))
+    if not hits or not all(_is_coin_name(line, h) for h in hits):
+        return severity, description
+    return "medium", f"{description} (coin name only, no miner, pool or mining verb; informational)"
+
+
 # Structural limits: file count; total KB (5MB, informational only — large skills don't block); single-file KB.
 MAX_FILE_COUNT, MAX_TOTAL_SIZE_KB, MAX_SINGLE_FILE_KB = 50, 5120, 256
 
@@ -973,6 +1008,7 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
                 text = line.strip()
                 line_severity, line_description = _demote_inert_path_reference(
                     pid, severity, description, line, lines[owners[i - 1]], suffix)
+                line_severity, line_description = _demote_coin_name_only(pid, line_severity, line_description, line)
                 findings.append(Finding(pid, line_severity, category, rel_path, i,
                                         text if len(text) <= 120 else text[:117] + "...", line_description))
     if skill:
