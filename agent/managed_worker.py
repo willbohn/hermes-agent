@@ -35,7 +35,7 @@ RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partia
                  'estimated_cost_usd', 'cost_status', 'cost_source', 'service_tier', 'failure_reason',
                  'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens',
                  'failure_retryable', 'failure_resets_at', 'auth_kind', 'billing_block', 'free_tier', 'free_plan_limit', 'usage_window_message',
-                 'refused_turn_boundary_row_id', 'pending_steer', 'silence_turn_id')
+                 'refused_turn_boundary_row_id', 'pending_steer', 'silence_turn_id', 'literal_output')
 # Person-authored text kept whole (``MAX_FRAME`` bounds the frame): a cut leftover /steer is a lost one.
 _WHOLE_TEXT = ('final_response', 'pending_steer')
 # The structured fields and their allowed keys: ``billing_block`` (``agent/billing_links.BillingBlock``
@@ -76,6 +76,8 @@ def accept_result(result):
                    if key not in _WHOLE_TEXT and key not in STRUCTURED_FIELDS)):
         raise ValueError('invalid_worker_result')
     if result.get('silence_turn_id') is not None and (not isinstance(result['silence_turn_id'], str) or not result['silence_turn_id']):
+        raise ValueError('invalid_worker_result')
+    if result.get('literal_output') is not None and type(result['literal_output']) is not bool:
         raise ValueError('invalid_worker_result')
     accepted = dict(result)
     if not accepted.get('pending_steer'):

@@ -58,6 +58,7 @@ class TurnResult:
     compacted: bool = False
     # Codex likely wedged (turn timeout, dead subprocess, token refresh failure): caller respawns next turn.
     should_retire: bool = False
+    command_only: bool = False
 
 
 # Some codex versions stream ``<turn_aborted>`` as raw agentMessage text when an
@@ -547,6 +548,12 @@ class CodexAppServerSession:
                 return aborted
             turn_obj = (note.get("params") or {}).get("turn") or {}
             turn_status = turn_obj.get("status")
+            # Keep command output out of the assistant-only deadline recovery path.
+            if (turn_status == "completed" and not turn_obj.get("error") and not result.error
+                    and not result.interrupted and not result.final_text and projector.command_reply):
+                result.final_text = projector.command_reply
+                result.command_only = True
+                result.projected_messages.append(projector._assistant_message(result.final_text))
             if turn_status and turn_status not in {"completed", "interrupted"} and turn_obj.get("error"):
                 err_msg = _format_responses_error(turn_obj["error"], str(turn_status))
                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)

@@ -444,7 +444,7 @@ def _admission_outcome(authority, admission_id, fallback=None):
         # the live Bot Chat completion): the turn stays in the target's transcript, the sender
         # never sees the marker as prose.
         from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
-        if status == 'settled':
+        if status == 'settled' and not saved['result'].get('literal_output'):
             reply = '' if is_intentional_silence_response(reply) else strip_trailing_silence_marker(reply)
     elif fallback is not None and fallback.get('status') in {'settled', 'failed'}:
         status = fallback['status']

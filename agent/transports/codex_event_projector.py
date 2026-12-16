@@ -44,6 +44,7 @@ class CodexEventProjector:
 
     def __init__(self) -> None:
         self._pending_reasoning: list[str] = []
+        self.command_reply = ""
 
     def project(self, notification: dict) -> ProjectionResult:
         """Project one notification; only ``item/completed`` materializes messages (deltas are display-only)."""
@@ -52,6 +53,14 @@ class CodexEventProjector:
         item = (notification.get("params", {}) or {}).get("item") or {}
         item_type = item.get("type") or ""
         item_id = item.get("id") or ""
+        if item_type not in {"reasoning", "contextCompaction"}:
+            self.command_reply = ""
+        exit_code = item.get("exitCode")
+        if item_type == "commandExecution" and item.get("status") == "completed" and type(exit_code) is int and exit_code == 0:
+            output = item.get("aggregatedOutput")
+            if isinstance(output, str) and output.strip():
+                marker = "\n[output truncated]"
+                self.command_reply = output if len(output) <= 4000 else output[:4000 - len(marker)] + marker
         if item_type == "agentMessage":
             return self._project_agent_message(item)
         if item_type == "reasoning":

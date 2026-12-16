@@ -835,6 +835,8 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         logger.warning("codex app-server session retired (turn error: %s)", turn.error)
         _close_codex_session(agent)
     reply = _transform_codex_reply(agent, turn, turn_id)
+    if getattr(turn, "command_only", False) is True:
+        reply["literal_output"] = True
     # The binding is published only once the transcript it belongs to is durable, and never for a
     # retired thread (the next agent would only resume into the same wedge).
     if _persist_projected_messages(agent, turn, messages) and not getattr(turn, "should_retire", False):

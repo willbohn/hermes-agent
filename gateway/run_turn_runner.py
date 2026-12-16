@@ -28,6 +28,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
+from gateway.response_filters import fence_literal_output
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -1268,7 +1269,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         ctx = self._ctx
         # Canonicalize a model-emitted computer-use screenshot path at the common result boundary so
         # the streaming finalizer and the non-streaming delivery path see the same response.
-        if isinstance(result, dict) and isinstance(result.get("final_response"), str):
+        _platform = getattr(getattr(ctx, "source", None), "platform", None)
+        if (
+            isinstance(result, dict)
+            and result.get("literal_output") is True
+            and isinstance(result.get("final_response"), str)
+            and result["final_response"]
+        ):
+            if _platform not in {Platform.LOCAL, Platform.API_SERVER}:
+                result["final_response"] = fence_literal_output(result["final_response"])
+        elif isinstance(result, dict) and isinstance(result.get("final_response"), str):
             result["final_response"] = repair_explicit_computer_use_media_paths(
                 result["final_response"], result.get("messages", []), history_offset=len(agent_history),
             )
@@ -1698,6 +1708,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # stored receipt cuts there instead of re-guessing from text (multimodal or rewritten input + a nudge).
             **({"current_turn_user_idx": result["current_turn_user_idx"]} if "current_turn_user_idx" in result else {}),
             **usage,
+            **({"literal_output": True} if result.get("literal_output") is True else {}),
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
         previewed = result.get("response_previewed", False)

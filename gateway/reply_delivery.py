@@ -40,13 +40,15 @@ async def settle_queued_local_reply(runner, context, result, text, original, can
     # LocalSessionAdapter.send only acknowledges. Keep the released text for the actual
     # handoff: if the follow-up is discarded, the opener still owns message.complete.
     if result.get('silence_turn_id') and not silent and not result.get('response_previewed'):
-        if not is_intentional_silence_response(text):
+        if result.get('literal_output'):
+            context.queued_held_reply = text
+        elif not is_intentional_silence_response(text):
             context.queued_held_reply = strip_trailing_silence_marker(text)
     if isinstance(original, dict):
         original['silenced'] = silent
         if silent:
             original.update(final_response='', pre_transform_response=None)
-        elif runner._silence_allowed_for_source(
+        elif not result.get('literal_output') and runner._silence_allowed_for_source(
             context.source, context.persist_user_display_kind, context.reply_expected, result,
         ):
             original['final_response'] = strip_trailing_silence_marker(original.get('final_response'))
@@ -69,7 +71,8 @@ def settle_managed_reply(store, result: dict, frame: dict, *, session_id: str) -
     from gateway.response_filters import strip_trailing_silence_marker
     kwargs = managed_reply_kwargs(frame)
     silent = local_silence_verdict(result, kwargs.get('persist_user_display_kind'), None)
-    text = '' if silent else strip_trailing_silence_marker(result.get('final_response') or '')
+    raw = result.get('final_response') or ''
+    text = '' if silent else (raw if result.get('literal_output') else strip_trailing_silence_marker(raw))
     settle_local_reply(store, result, silent, session_id=session_id)
     result['final_response'] = text
     return text

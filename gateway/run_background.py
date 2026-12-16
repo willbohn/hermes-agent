@@ -8,6 +8,7 @@ from typing import Optional
 from agent.i18n import t
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.response_filters import fence_literal_output
 from gateway.session import SessionSource
 
 logger = logging.getLogger("gateway.run")
@@ -127,7 +128,10 @@ class GatewayBackgroundMixin:
                 response = t("gateway.shared.error_prefix", error=result["error"])
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.
             if response:
-                response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))
+                if result and result.get("literal_output"):
+                    response = fence_literal_output(response)
+                else:
+                    response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))
 
             preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
             header = t("gateway.background.complete_header", preview=preview)

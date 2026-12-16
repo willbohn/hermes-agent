@@ -1993,10 +1993,14 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
     final_response = result.get("final_response", "") or ""
     # Repair model-mangled computer_use media paths before delivery (fail-open, as in gateway).
     if final_response:
-        from gateway.media_repair import repair_explicit_computer_use_media_paths
+        if result.get("literal_output"):
+            from gateway.response_filters import fence_literal_output
+            final_response = fence_literal_output(final_response)
+        else:
+            from gateway.media_repair import repair_explicit_computer_use_media_paths
 
-        final_response = repair_explicit_computer_use_media_paths(
-            final_response, result.get("messages", []))
+            final_response = repair_explicit_computer_use_media_paths(
+                final_response, result.get("messages", []))
     if final_response.strip() == "(No response generated)":
         final_response = ""
     # The "⚠️ No reply" turn-completion explainer would be delivered as a cron warning; detect it

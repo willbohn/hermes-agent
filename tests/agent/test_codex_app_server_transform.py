@@ -14,13 +14,13 @@ from agent.codex_runtime import run_codex_app_server_turn
 from tests.fakes.redactor_plugin import RAW, REWRITE, redactor_home
 
 
-def _codex_agent(final_text: str):
+def _codex_agent(final_text: str, *, command_only: bool = False):
     agent = MagicMock()
     agent._codex_session = MagicMock()  # a seeded session: no subprocess spawn
     agent._codex_session.run_turn.return_value = SimpleNamespace(
         interrupted=False, error=None, thread_id="thread-1", turn_id="turn-1", tool_iterations=0,
         projected_messages=[{"role": "assistant", "content": final_text}], final_text=final_text,
-        should_retire=False)
+        command_only=command_only, should_retire=False)
     agent._codex_session_prompt = None
     agent.tool_progress_callback = None
     agent._iters_since_skill = agent._skill_nudge_interval = 0
@@ -51,3 +51,22 @@ def test_codex_reply_is_rewritten_before_it_is_returned_or_stored():
     assert [m["content"] for m in result["messages"] if m["role"] == "assistant"] == [REWRITE]
     # External memory keeps the reply the user got, not the text the plugin removed.
     assert agent._sync_external_memory_for_turn.call_args.kwargs["final_response"] == REWRITE
+    assert not result.get("literal_output")
+
+
+def test_codex_command_only_reply_keeps_literal_output_across_transform():
+    from hermes_cli import plugins
+
+    redactor_home(Path(os.environ["HERMES_HOME"]), "http://127.0.0.1:9/v1", hold=True)
+    plugins._reset_plugin_managers_for_tests()
+    try:
+        agent = _codex_agent(RAW, command_only=True)
+        result = run_codex_app_server_turn(
+            agent, user_message="run check", original_user_message="run check",
+            messages=[{"role": "user", "content": "run check"}], effective_task_id="task-2", turn_id="t2")
+    finally:
+        plugins._reset_plugin_managers_for_tests()
+
+    assert result["final_response"] == REWRITE
+    assert result["response_transformed"] is True
+    assert result["literal_output"] is True

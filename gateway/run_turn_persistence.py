@@ -100,6 +100,23 @@ class GatewayTurnPersistenceMixin:
             # the human-turn notice. Live delivery must stay silent rather than become an error.
             logger.warning("Could not record the room silence decision for %s", session_key, exc_info=True)
 
+    def _finalize_local_receipt(
+        self, captured, intentional_silence: bool, silence_source, silence_kind, silence_reply_expected, agent_result,
+    ) -> None:
+        from gateway.response_filters import strip_trailing_silence_marker
+
+        if captured is None or not isinstance(captured.get("result"), dict):
+            return
+        receipt = captured["result"]
+        receipt['silenced'] = bool(intentional_silence)
+        if intentional_silence:
+            receipt.update(final_response='', pre_transform_response=None)
+        elif not agent_result.get("literal_output") and cast("GatewayRunner", self)._silence_allowed_for_source(
+            silence_source, silence_kind, silence_reply_expected, agent_result,
+        ):
+            # Only eligible receipts drop a closing marker; keep their transform origin.
+            receipt['final_response'] = strip_trailing_silence_marker(receipt.get('final_response'))
+
     async def _hmwa_shape_agent_response(
         self, agent_result, source, history, session_entry, session_key,
         _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
@@ -152,11 +169,13 @@ class GatewayTurnPersistenceMixin:
         # "(empty)" = the model produced no visible content after exhausting all retries. One
         # text with the CLI explainer and the desktop (agent/turn_explainers.py) so the user
         # reads the same words on every surface.
-        if not automatic_notices_allowed(source) and (response == "(empty)" or agent_result.get("failed")):
+        if not automatic_notices_allowed(source) and (
+            (response == "(empty)" and not agent_result.get("literal_output")) or agent_result.get("failed")
+        ):
             # A failed or empty turn's text is runtime failure copy, never the model's answer: a bot
             # peer would take it as a message to answer (#137027).
             response = ""
-        if response == "(empty)" and not _intentional_silence:
+        if response == "(empty)" and not _intentional_silence and not agent_result.get("literal_output"):
             from agent.turn_explainers import EMPTY_RESPONSE_EXPLANATION
 
             _model = str(agent_result.get("model") or "").strip() or t("gateway.errors.empty_response_model_label")
@@ -186,7 +205,8 @@ class GatewayTurnPersistenceMixin:
                 response = ''  # a failed marker-only turn needs the ordinary failure explanation
             _intentional_silence = local_silent
         if not _intentional_silence:
-            response = strip_trailing_silence_marker(response)
+            if not agent_result.get("literal_output"):
+                response = strip_trailing_silence_marker(response)
             # A bot peer gets the model's own words only: the runtime's retry hints and "not
             # processed" lines are new inbound messages for its turn loop (#137027).
             if automatic_notices_allowed(source):
@@ -219,17 +239,10 @@ class GatewayTurnPersistenceMixin:
             from gateway.session_results import execution_result
             from gateway.reply_delivery import settle_local_reply_for_runner
             await settle_local_reply_for_runner(self, agent_result, _intentional_silence)
-            captured = execution_result.get()
-            if captured is not None and isinstance(captured.get("result"), dict):
-                receipt = captured["result"]
-                receipt['silenced'] = bool(_intentional_silence)
-                if _intentional_silence:
-                    receipt.update(final_response='', pre_transform_response=None)
-                elif cast("GatewayRunner", self)._silence_allowed_for_source(
-                    _silence_source, _silence_kind, _silence_reply_expected, agent_result,
-                ):
-                    # Only eligible receipts drop a closing marker; keep their transform origin.
-                    receipt['final_response'] = strip_trailing_silence_marker(receipt.get('final_response'))
+            self._finalize_local_receipt(
+                execution_result.get(), _intentional_silence,
+                _silence_source, _silence_kind, _silence_reply_expected, agent_result,
+            )
         return response, _intentional_silence, agent_messages
 
     # reasoning_style → (header catalog key, per-line quote prefix for blank / non-blank lines)

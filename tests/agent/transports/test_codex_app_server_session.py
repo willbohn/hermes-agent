@@ -444,6 +444,56 @@ class TestRunTurn:
         (_, params), = [r for r in client.requests if r[0] == "turn/start"]
         assert "serviceTier" in params and params["serviceTier"] is None
 
+    @pytest.mark.parametrize(("command", "status", "reply", "expected"), [
+        ({}, "completed", None, "DEPLOY_CHECK_OK\n"),
+        ({}, "completed", "done", "done"),
+        ({"aggregatedOutput": " \n"}, "completed", None, ""),
+        ({"exitCode": 1}, "completed", None, ""),
+        ({"exitCode": False}, "completed", None, ""),
+        ({"status": "failed"}, "completed", None, ""),
+        ({}, "failed", None, ""),
+        ({}, "interrupted", None, ""),
+    ])
+    def test_command_reply_requires_clean_completion(self, command, status, reply, expected):
+        client = FakeClient()
+        item = {"type": "commandExecution", "status": "completed", "exitCode": 0,
+                "command": "check", "aggregatedOutput": "DEPLOY_CHECK_OK\n"}
+        client.queue_notification("item/completed", item={**item, "id": "first", "aggregatedOutput": "stale"})
+        client.queue_notification("item/completed", item={**item, "id": "last", **command})
+        if reply:
+            client.queue_notification("item/completed", item={"type": "agentMessage", "id": "msg", "text": reply})
+        error = {"message": "turn failed"} if status == "failed" else None
+        client.queue_notification("turn/completed", turn={"id": "turn-fake-001", "status": status, "error": error})
+
+        result = make_session(client).run_turn("check", turn_timeout=2.0)
+
+        assert result.final_text == expected
+        assert result.command_only is (expected == "DEPLOY_CHECK_OK\n")
+        assert bool(result.error) == bool(error)
+        assert [m["content"] for m in result.projected_messages if m["role"] == "assistant" and m["content"]] == (
+            [expected] if expected else []
+        )
+
+    @pytest.mark.parametrize("tail", ["reasoning", "contextCompaction", "fileChange", "commentary"])
+    def test_command_reply_tail(self, tail):
+        client = FakeClient()
+        if tail == "commentary":
+            client.queue_notification("item/completed", item={"type": "agentMessage", "text": "checking"})
+        output = "x" * 5000
+        client.queue_notification("item/completed", item={"type": "commandExecution", "id": "cmd",
+                                  "status": "completed", "exitCode": 0, "aggregatedOutput": output})
+        if tail != "commentary":
+            client.queue_notification("item/completed", item={"type": tail, "summary": ["verified"]})
+        client.queue_notification("turn/completed", turn={"id": "turn-fake-001", "status": "completed"})
+        result = make_session(client).run_turn("check", turn_timeout=2.0)
+        if tail in {"fileChange", "commentary"}:
+            assert result.final_text == ("checking" if tail == "commentary" else "")
+            return
+        assert len(result.final_text) == 4000 and result.final_text.endswith("[output truncated]")
+        assert output in result.projected_messages[1]["content"]
+        if tail == "reasoning":
+            assert result.projected_messages[-1]["reasoning"] == "verified"
+
     def test_tool_iteration_counter_ticks(self):
         client = FakeClient()
         # Two completed exec items + one final agent message

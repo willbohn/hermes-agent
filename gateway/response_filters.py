@@ -290,6 +290,8 @@ def is_intentional_silence_agent_result(agent_result: dict | None, response: Any
     """
     if not (isinstance(agent_result, dict) and not agent_result.get("failed")):
         return False
+    if agent_result.get("literal_output") is True:
+        return False
     if is_intentional_silence_response(response):
         return True
     return agent_result.get("turn_exit_reason") == NOTIFICATION_NO_REPLY_EXIT and not (
@@ -383,3 +385,19 @@ def is_partial_silence_marker(text: Any) -> bool:
         c and any(marker.startswith(c) for marker in LIVE_GATEWAY_SILENT_MARKERS)
         for c in _canonical_silence_candidates(text)
     )
+
+
+def fence_literal_output(text: str) -> str:
+    """Wrap raw command output as an inert fenced block for delivery surfaces.
+
+    Prepends a visible label outside the fence so autonomous silence matchers (which peel
+    code fences) never swallow marker-only output, replaces backticks so output cannot close
+    the fence, and breaks directive openers (``MEDIA:``, markdown/HTML images, ``[[...]]``)
+    that some paths scan even inside fences.
+    """
+    escaped = text.replace("`", "ˋ")
+    escaped = re.sub(r"(?i)MEDIA:", lambda m: m.group(0)[:5] + "\u200b:", escaped)
+    escaped = re.sub(r"(?i)<img", lambda m: "<\u200b" + m.group(0)[1:], escaped)
+    escaped = escaped.replace("![", "!\u200b[")
+    escaped = re.sub(r"\[(?=\[)", "[\u200b", escaped)
+    return f"Command output:\n```text\n{escaped}\n```"

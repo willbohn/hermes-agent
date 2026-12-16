@@ -137,6 +137,10 @@ The kanban tools are gated by `HERMES_KANBAN_TASK` env var the dispatcher sets �
 | Named custom providers (`providers.<name>`) | yes | yes — a matching `[model_providers.<name>]` in `~/.codex/config.toml` is required |
 | Other non-OpenAI providers | yes | n/a — not routed through codex |
 
+### Command-only replies
+
+If a turn completes without assistant text and its last command succeeded, Hermes shows up to 4,000 characters of nonblank output. The full output stays in the tool result. Earlier assistant commentary takes precedence, and a later tool call cancels the fallback. Messaging gateways (including `/background`, webhooks) and cron delivery wrap the output as a `Command output:` fenced code block rather than interpreting attachment or silence instructions, and API server responses skip `MEDIA:` data-URL expansion for literal command output.
+
 ### Live display
 
 Even though the agent loop runs inside the Codex subprocess, the runtime
